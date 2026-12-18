@@ -22,8 +22,11 @@ pub fn is_url(target: &str) -> bool {
 fn shell(line: &str) -> Command {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        // `Command::args` escapes quotes as `\"`, which cmd.exe does not understand; pass the
+        // line verbatim. `/S` makes cmd strip exactly the outer pair of quotes we add.
         let mut c = Command::new("cmd");
-        c.args(["/C", line]);
+        c.raw_arg(format!("/S /C \"{line}\""));
         c
     }
     #[cfg(not(windows))]
@@ -34,12 +37,26 @@ fn shell(line: &str) -> Command {
     }
 }
 
+/// Quotes a file path for the platform shell: `cmd.exe` only understands double quotes (and
+/// Windows paths cannot contain `"`); POSIX `sh` uses single quotes with `'` escaped.
+pub fn quote_path(p: &Path) -> String {
+    let s = p.display().to_string();
+    #[cfg(windows)]
+    {
+        format!("\"{s}\"")
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
 /// Runs a slot command with `{name}` placeholders replaced by quoted paths and `stdin` piped in.
 /// `cancel` is polled while it runs; returning true kills the command (barge-in).
 pub fn run_command(cmd: &str, subs: &[(&str, &Path)], stdin: &str, timeout: Duration, cancel: Option<&dyn Fn() -> bool>) -> Result<String, String> {
     let mut line = cmd.trim().to_string();
     for (k, p) in subs {
-        line = line.replace(&format!("{{{k}}}"), &format!("'{}'", p.display()));
+        line = line.replace(&format!("{{{k}}}"), &quote_path(p));
     }
     let mut child = shell(&line)
         .stdin(Stdio::piped())
@@ -272,6 +289,23 @@ mod tests {
         let t0 = Instant::now();
         let stop = || t0.elapsed() > Duration::from_millis(100);
         assert!(run_command("sleep 5", &[], "", Duration::from_secs(10), Some(&stop)).unwrap_err().contains("PREEMPTED"));
+    }
+
+    #[test]
+    fn placeholder_paths_survive_the_platform_shell() {
+        // Regression: single quotes are literal characters under cmd.exe, so a seat command
+        // like `type {wav}` received `'C:\...\clip.wav'` and could never open the file.
+        let dir = std::env::temp_dir().join(format!("jarvis slot's quote {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("clip.wav");
+        std::fs::write(&f, "payload").unwrap();
+        #[cfg(windows)]
+        let cmd = "type {wav}";
+        #[cfg(not(windows))]
+        let cmd = "cat {wav}";
+        let out = run_command(cmd, &[("wav", &f)], "", Duration::from_secs(10), None).unwrap();
+        assert_eq!(out, "payload");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

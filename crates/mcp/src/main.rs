@@ -1119,11 +1119,7 @@ impl ServerState {
                 let confirm = args["confirm"].as_bool().unwrap_or(false);
                 match action {
                     "read" => {
-                        let out = std::process::Command::new("xclip")
-                            .args(["-o", "-selection", "clipboard"])
-                            .output()
-                            .map_err(|e| format!("xclip read failed: {e}"))?;
-                        let raw = String::from_utf8_lossy(&out.stdout).into_owned();
+                        let raw = jarvis_platform::clipboard::read_text()?;
                         let redacted = redact_pii_with_gliner(&self.local_models, &raw);
                         Ok(json!({ "content": [{ "type": "text", "text": redacted }] }))
                     }
@@ -1151,15 +1147,7 @@ impl ServerState {
                                 "content": [{ "type": "text", "text": format!("DRY-RUN: clipboard write ({} bytes)", text.len()) }]
                             }));
                         }
-                        let mut child = std::process::Command::new("xclip")
-                            .args(["-i", "-selection", "clipboard"])
-                            .stdin(std::process::Stdio::piped())
-                            .spawn()
-                            .map_err(|e| format!("xclip write spawn failed: {e}"))?;
-                        if let Some(mut stdin) = child.stdin.take() {
-                            let _ = stdin.write_all(text.as_bytes());
-                        }
-                        let _ = child.wait();
+                        jarvis_platform::clipboard::write_text(text)?;
                         Ok(json!({
                             "content": [{ "type": "text", "text": format!("CLIPBOARD_WRITTEN: {} bytes", text.len()) }]
                         }))
@@ -1341,7 +1329,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_clipboard",
-            "description": "On-demand clipboard read/write (via xclip) with safety_gate and optional GLiNER PII redaction.",
+            "description": "On-demand clipboard read/write (xclip on Linux, native clipboard on Windows/macOS) with safety_gate and optional GLiNER PII redaction.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

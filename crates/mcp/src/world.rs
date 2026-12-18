@@ -72,8 +72,7 @@ fn read_proc_comm(pid: u32) -> Option<String> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = pid;
-        None
+        jarvis_platform::process::process_name(pid)
     }
 }
 
