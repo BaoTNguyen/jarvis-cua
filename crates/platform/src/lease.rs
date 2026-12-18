@@ -120,6 +120,22 @@ pub fn inspect_live_proc(pid: u32) -> Option<LiveProc> {
     Some(LiveProc { pid, start_time: id.start_time, cmdline: id.cmdline, uid: id.uid, exe: id.exe })
 }
 
+/// Like [`inspect_live_proc`], but waits out the fork→exec window. Immediately after `spawn()` a
+/// Linux child's `/proc/<pid>/cmdline` still shows its *parent's* command line; a lease recorded
+/// then would never match later, so the reaper would skip it and leak the process.
+fn inspect_settled_proc(pid: u32) -> Option<LiveProc> {
+    let parent = inspect_live_proc(std::process::id()).map(|p| p.cmdline);
+    let mut last = None;
+    for _ in 0..100 {
+        last = inspect_live_proc(pid);
+        match (&last, &parent) {
+            (Some(l), Some(par)) if &l.cmdline == par => std::thread::sleep(std::time::Duration::from_millis(10)),
+            _ => break,
+        }
+    }
+    last
+}
+
 /// Records a new lease for a spawned helper or virtual display process.
 pub fn record_lease(
     kind: LeaseKind,
@@ -127,7 +143,7 @@ pub fn record_lease(
     display: Option<String>,
     session_id: String,
 ) -> Result<ProcessLease, String> {
-    let live = inspect_live_proc(pid)
+    let live = inspect_settled_proc(pid)
         .ok_or_else(|| format!("cannot inspect spawned pid {pid} to create lease"))?;
     let exe = live.exe.as_str();
     if is_protected_browser_exe(exe) {
