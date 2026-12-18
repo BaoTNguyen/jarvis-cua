@@ -1,0 +1,20 @@
+[package]
+name = "jarvis-platform"
+description = "Cross-platform OS backends for Linux (X11/Wayland/AT-SPI), macOS (ScreenCaptureKit/AX/Quartz), and Windows (WGC/UIA/SendInput)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+jarvis-core.workspace = true
+image.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["randr", "xtest", "composite", "xinput"] }
+zbus = { version = "5", default-features = false, features = ["blocking-api", "tokio"] }
+
+# Future OS backends:
+# [target.'cfg(target_os = "macos")'.dependencies]   -> objc2, objc2-app-kit, objc2-screen-capture-kit, core-graphics
+# [target.'cfg(target_os = "windows")'.dependencies] -> windows

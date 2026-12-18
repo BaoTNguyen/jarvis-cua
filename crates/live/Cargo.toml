@@ -1,0 +1,23 @@
+[package]
+name = "jarvis-live"
+description = "Pure-Rust duplex A/V orchestrator, click-through X11 HUD, and deterministic eval harness for Jarvis CUA"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "jarvis-live"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+jarvis-core.workspace = true
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["x11", "wayland"] }
+x11rb = { version = "0.13", features = ["shape"] }

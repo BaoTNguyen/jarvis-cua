@@ -1,0 +1,14 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # rustup on the runner picks up rust-toolchain.toml (pinned channel + clippy)
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+      - run: cargo build -p jarvis-live -p jarvis-mcp --release
+      - run: python3 harness/test_self_improve.py
+      # ponytail: informational until the existing style warnings are cleaned up; then add `-- -D warnings`
+      - run: cargo clippy --workspace --all-targets

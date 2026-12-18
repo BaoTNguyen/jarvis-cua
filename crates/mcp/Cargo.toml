@@ -1,0 +1,19 @@
+[package]
+name = "jarvis-mcp"
+description = "Lightweight zero-GPUI MCP server (Eyes + Hands + Always-Hot OS World State) for Jarvis CUA"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "jarvis-mcp"
+path = "src/main.rs"
+
+[dependencies]
+jarvis-core.workspace = true
+jarvis-platform.workspace = true
+base64.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true

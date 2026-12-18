@@ -1,0 +1,285 @@
+//! One client for every model slot (brain, STT, System 1, grounder), so each slot works the
+//! same three ways:
+//! - a local or custom endpoint: `url`
+//! - a cloud API: `url` + an API key (sent as a bearer token)
+//! - a seat or any program: a `command` (the user's own agent CLI, or a script)
+//!
+//! A slot target that isn't `http(s)://` is a command. It gets the prompt on stdin, `{image}` /
+//! `{wav}` are replaced with quoted file paths, and its stdout is the reply.
+
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+pub fn is_url(target: &str) -> bool {
+    let t = target.trim();
+    t.starts_with("http://") || t.starts_with("https://")
+}
+
+fn shell(line: &str) -> Command {
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("cmd");
+        c.args(["/C", line]);
+        c
+    }
+    #[cfg(not(windows))]
+    {
+        let mut c = Command::new("sh");
+        c.args(["-c", line]);
+        c
+    }
+}
+
+/// Runs a slot command with `{name}` placeholders replaced by quoted paths and `stdin` piped in.
+/// `cancel` is polled while it runs; returning true kills the command (barge-in).
+pub fn run_command(cmd: &str, subs: &[(&str, &Path)], stdin: &str, timeout: Duration, cancel: Option<&dyn Fn() -> bool>) -> Result<String, String> {
+    let mut line = cmd.trim().to_string();
+    for (k, p) in subs {
+        line = line.replace(&format!("{{{k}}}"), &format!("'{}'", p.display()));
+    }
+    let mut child = shell(&line)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("command failed to start: {e}"))?;
+    let input = stdin.to_string();
+    let mut sin = child.stdin.take();
+    let writer = std::thread::spawn(move || {
+        if let Some(s) = sin.as_mut() {
+            let _ = s.write_all(input.as_bytes());
+        }
+    });
+    let mut so = child.stdout.take().ok_or("no stdout")?;
+    let mut se = child.stderr.take().ok_or("no stderr")?;
+    let out_t = std::thread::spawn(move || {
+        let mut b = String::new();
+        let _ = so.read_to_string(&mut b);
+        b
+    });
+    let err_t = std::thread::spawn(move || {
+        let mut b = String::new();
+        let _ = se.read_to_string(&mut b);
+        b
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+            break s;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("command timed out after {}s", timeout.as_secs()));
+        }
+        if cancel.is_some_and(|c| c()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("PREEMPTED: generation changed mid-inference".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let _ = writer.join();
+    let out = out_t.join().unwrap_or_default();
+    let err = err_t.join().unwrap_or_default();
+    if !status.success() {
+        // CLIs disagree on where errors go, so show both streams.
+        let tail = |t: &str| t.trim().chars().take(300).collect::<String>();
+        return Err(format!("command exited {status}: {} {}", tail(&err), tail(&out)).trim_end().to_string());
+    }
+    Ok(out.trim().to_string())
+}
+
+/// POSTs JSON over http or https (via curl), with an optional bearer key.
+pub fn post_json(url: &str, body: &[u8], key: Option<&str>, timeout_secs: u64) -> Result<Value, String> {
+    let mut c = Command::new("curl");
+    c.args(["-sS", "--fail-with-body", "--max-time", &timeout_secs.to_string(), "-H", "Content-Type: application/json"]);
+    if let Some(k) = key.map(str::trim).filter(|k| !k.is_empty()) {
+        c.args(["-H", &format!("Authorization: Bearer {k}")]);
+    }
+    let mut child = c
+        .args(["--data-binary", "@-", url.trim()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("curl failed to start: {e}"))?;
+    if let Some(mut s) = child.stdin.take() {
+        s.write_all(body).map_err(|e| format!("curl stdin: {e}"))?;
+    }
+    let out = child.wait_with_output().map_err(|e| format!("curl: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() {
+        return Err(format!(
+            "{url} failed: {} {}",
+            String::from_utf8_lossy(&out.stderr).trim(),
+            text.chars().take(300).collect::<String>()
+        ));
+    }
+    serde_json::from_str(text.trim()).map_err(|e| format!("{url} returned non-JSON ({e}): {}", text.chars().take(200).collect::<String>()))
+}
+
+/// Pulls a JSON object out of a model reply: tolerates code fences, prose around it, and
+/// common wrappers (an OpenAI chat response, or an agent CLI's `{"result": "..."}`).
+pub fn extract_json(text: &str) -> Result<Value, String> {
+    let t = text.trim();
+    let (Some(a), Some(b)) = (t.find('{'), t.rfind('}')) else {
+        return Err(format!("no JSON object in reply: {}", t.chars().take(200).collect::<String>()));
+    };
+    let v: Value = serde_json::from_str(&t[a..=b])
+        .map_err(|e| format!("invalid JSON in reply ({e}): {}", t.chars().take(200).collect::<String>()))?;
+    if let Some(inner) = v["choices"][0]["message"]["content"].as_str().or_else(|| v["result"].as_str()) {
+        return extract_json(inner);
+    }
+    Ok(v)
+}
+
+/// Asks an LLM slot for a JSON object. URL targets get an OpenAI-compatible chat request
+/// (`/v1/chat/completions`, which local servers and the major cloud APIs all serve); command
+/// targets get the same prompt on stdin, with the image saved to a file passed as `{image}`.
+#[allow(clippy::too_many_arguments)]
+pub fn chat_json(
+    target: &str,
+    model: &str,
+    key: Option<&str>,
+    system: &str,
+    user: &str,
+    image_jpeg: Option<&[u8]>,
+    schema: Option<(&str, Value)>,
+    max_tokens: u32,
+    timeout_secs: u64,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<Value, String> {
+    if target.trim().is_empty() {
+        return Err("slot not configured".into());
+    }
+    if !is_url(target) {
+        let img = image_jpeg.map(|b| {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let p = std::env::temp_dir().join(format!("jarvis-slot-{}-{nanos}.jpg", std::process::id()));
+            let _ = std::fs::write(&p, b);
+            p
+        });
+        let mut prompt = format!("{system}\n\n{user}");
+        if let Some(p) = &img {
+            prompt.push_str(&format!("\n\nScreenshot (JPEG file): {}", p.display()));
+        }
+        let subs: Vec<(&str, &Path)> = img.as_deref().map(|p| ("image", p)).into_iter().collect();
+        let res = run_command(target, &subs, &prompt, Duration::from_secs(timeout_secs), cancel);
+        if let Some(p) = img {
+            let _ = std::fs::remove_file(p);
+        }
+        return extract_json(&res?);
+    }
+    let api = key.is_some_and(|k| !k.trim().is_empty());
+    let mut content = vec![json!({"type": "text", "text": user})];
+    if let Some(b) = image_jpeg {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b);
+        content.push(json!({"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{b64}")}}));
+    }
+    let mut req = json!({
+        "model": model,
+        "max_tokens": if api { max_tokens.max(4096) } else { max_tokens },
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}],
+    });
+    apply_local_extras(&mut req, api);
+    if let Some((name, s)) = &schema {
+        req["response_format"] = json!({"type": "json_schema", "json_schema": {"name": name, "strict": true, "schema": s}});
+    }
+    let mut resp = post_json(target, req.to_string().as_bytes(), key, timeout_secs);
+    if api && schema.is_some() && resp.as_ref().is_err_and(|e| e.contains("400")) {
+        // Some APIs reject structured outputs for some models; the prompt already asks for JSON.
+        req.as_object_mut().map(|o| o.remove("response_format"));
+        resp = post_json(target, req.to_string().as_bytes(), key, timeout_secs);
+    }
+    let resp = resp?;
+    let raw = resp["choices"][0]["message"]["content"]
+        .as_str()
+        .ok_or_else(|| format!("missing choices[0].message.content in {}", resp.to_string().chars().take(200).collect::<String>()))?;
+    extract_json(raw)
+}
+
+/// Asks a grounding slot where a described UI target is on a `w`x`h` screenshot.
+/// `Ok(None)` means the model answered but didn't find it.
+pub fn ground_point(target: &str, model: &str, key: Option<&str>, description: &str, jpeg: &[u8], [w, h]: [u32; 2]) -> Result<Option<(i64, i64)>, String> {
+    if target.trim().is_empty() {
+        return Err("no visual grounder configured: set [grounder] (or a [brain]) in the jarvis-live config".into());
+    }
+    let schema = json!({
+        "type": "object",
+        "properties": { "found": { "type": "boolean" }, "x": { "type": "integer" }, "y": { "type": "integer" } },
+        "required": ["found", "x", "y"],
+        "additionalProperties": false
+    });
+    let v = chat_json(
+        target,
+        model,
+        key,
+        &format!("Locate the requested UI target on this {w}x{h} screenshot, in pixels from the top-left. Return JSON ONLY: {{\"found\": true/false, \"x\": int, \"y\": int}}."),
+        &format!("Target: {description}"),
+        Some(jpeg),
+        Some(("ground_point", schema)),
+        64,
+        if is_url(target) { 30 } else { 180 },
+        None,
+    )
+    .map_err(|e| format!("grounder: {e}"))?;
+    if !v["found"].as_bool().unwrap_or(false) {
+        return Ok(None);
+    }
+    let x = v["x"].as_i64().ok_or("grounder reply has no integer x")?.clamp(0, w.saturating_sub(1) as i64);
+    let y = v["y"].as_i64().ok_or("grounder reply has no integer y")?.clamp(0, h.saturating_sub(1) as i64);
+    Ok(Some((x, y)))
+}
+
+/// Fields only local servers (llama.cpp, vLLM, Ollama) understand. Cloud APIs get none of them:
+/// strict ones reject unknown fields, and some reject temperatures below 1.
+pub fn apply_local_extras(req: &mut Value, api: bool) {
+    if !api {
+        req["temperature"] = json!(0.1);
+        req["chat_template_kwargs"] = json!({"enable_thinking": false});
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_json_from_fences_prose_and_wrappers() {
+        assert_eq!(extract_json("```json\n{\"a\":1}\n```").unwrap()["a"], 1);
+        assert_eq!(extract_json("Sure! {\"a\":2} done").unwrap()["a"], 2);
+        assert_eq!(extract_json(r#"{"result":"{\"a\":3}"}"#).unwrap()["a"], 3);
+        assert_eq!(extract_json(r#"{"choices":[{"message":{"content":"{\"a\":4}"}}]}"#).unwrap()["a"], 4);
+        assert!(extract_json("no json").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_target_gets_prompt_on_stdin_and_image_path() {
+        // A fake "agent CLI": echoes back whether it saw the prompt and a readable image file.
+        let cmd = r#"p=$(cat); test -s {image} && case "$p" in *find-me*) echo '{"ok":true}';; esac"#;
+        let v = chat_json(cmd, "", None, "sys", "find-me", Some(b"jpegbytes"), None, 64, 10, None).unwrap();
+        assert_eq!(v["ok"], true);
+        assert!(chat_json("exit 3", "", None, "s", "u", None, None, 64, 10, None).unwrap_err().contains("exited"));
+        assert!(run_command("echo bad-key; exit 1", &[], "", Duration::from_secs(5), None).unwrap_err().contains("bad-key"));
+        assert!(run_command("sleep 5", &[], "", Duration::from_millis(200), None).unwrap_err().contains("timed out"));
+        let t0 = Instant::now();
+        let stop = || t0.elapsed() > Duration::from_millis(100);
+        assert!(run_command("sleep 5", &[], "", Duration::from_secs(10), Some(&stop)).unwrap_err().contains("PREEMPTED"));
+    }
+
+    #[test]
+    fn api_requests_carry_no_local_only_fields() {
+        let mut r = json!({});
+        apply_local_extras(&mut r, true);
+        assert!(r.get("temperature").is_none() && r.get("chat_template_kwargs").is_none());
+        apply_local_extras(&mut r, false);
+        assert!(r.get("temperature").is_some());
+    }
+}
