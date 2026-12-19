@@ -15,7 +15,7 @@ pub fn find_mcp_binary() -> Result<PathBuf, String> {
     {
         // Installed or built next to us.
         let sibling = dir.join(&name);
-        if sibling.exists() {
+        if sibling.is_file() {
             return Ok(sibling);
         }
         // `cargo test` runs from `target/<profile>/deps` or `target/<profile>/build/<crate>/<hash>/out`:
@@ -24,7 +24,7 @@ pub fn find_mcp_binary() -> Result<PathBuf, String> {
         if exe.components().any(|c| c.as_os_str() == "target") {
             for anc in dir.ancestors().take(8) {
                 let cand = anc.join(&name);
-                if cand.exists() {
+                if cand.is_file() {
                     return Ok(cand);
                 }
                 if anc.file_name().is_some_and(|n| n == "target") {
@@ -35,7 +35,7 @@ pub fn find_mcp_binary() -> Result<PathBuf, String> {
     }
     for rel in ["target/release", "target/debug"] {
         let p = PathBuf::from(rel).join(&name);
-        if p.exists() {
+        if p.is_file() {
             return Ok(p);
         }
     }
