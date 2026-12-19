@@ -445,9 +445,8 @@ fn detect_active_agent_seat() -> Option<&'static str> {
     None
 }
 
-fn detect_cloud_brain_from_env() -> Option<(BrainConfig, &'static str)> {
-    // OpenAI-compatible vision endpoints for major cloud providers.
-    let providers: [(&str, &str, &str); 7] = [
+/// OpenAI-compatible vision endpoints for the major cloud providers: (key env var, URL, model).
+pub const CLOUD_PROVIDERS: [(&str, &str, &str); 7] = [
         (
             "ANTHROPIC_API_KEY",
             "https://api.anthropic.com/v1/chat/completions",
@@ -483,8 +482,10 @@ fn detect_cloud_brain_from_env() -> Option<(BrainConfig, &'static str)> {
             "https://api.fireworks.ai/inference/v1/chat/completions",
             "accounts/fireworks/models/qwen2p5-vl-32b-instruct",
         ),
-    ];
-    for (env_name, url, model) in providers {
+];
+
+fn detect_cloud_brain_from_env() -> Option<(BrainConfig, &'static str)> {
+    for (env_name, url, model) in CLOUD_PROVIDERS {
         if JarvisConfig::resolve_api_key(env_name).is_some() {
             return Some((
                 BrainConfig {
@@ -859,6 +860,29 @@ pub fn run_doctor(cfg: &JarvisConfig) -> bool {
         }
     }
     brain_ok && stt_ok && sys1_ok && grounder_ok
+}
+
+/// One real request against a single configured slot, in the format the live loop uses. This is
+/// the same check `doctor` runs, exposed so the UI's "Test" button does exactly the same thing.
+pub fn probe_slot(cfg: &JarvisConfig, slot: &str) -> Result<String, String> {
+    let jpeg = test_screenshot();
+    match slot {
+        "brain" => doctor_brain(cfg, &jpeg),
+        "stt" => crate::duplex::stt_self_test(&cfg.stt)
+            .map(|ms| format!("transcribed a test clip in {ms:.0} ms")),
+        "system1" => crate::llm::decide_with_gliner(&cfg.system1, "scroll down")
+            .map(|(intent, _, ms)| format!("routed \"scroll down\" as {intent} in {ms:.0} ms"))
+            .ok_or_else(|| "gave no routing decision for \"scroll down\"".to_string()),
+        "grounder" => {
+            if cfg.grounder_is_box_detector() {
+                return probe_url(&cfg.grounder.url).map(|ms| format!("box detector reachable ({ms:.0} ms)"));
+            }
+            let t0 = Instant::now();
+            jarvis_core::slot::ground_point(&cfg.grounder.target(), &cfg.grounder.model, cfg.grounder.key().as_deref(), "the black square", &jpeg, [320, 200])
+                .map(|hit| format!("{} in {:.0} ms", hit.map_or("answered: not found".into(), |(x, y)| format!("pointed at {x},{y}; square spans 200-260,60-120")), t0.elapsed().as_secs_f64() * 1000.0))
+        }
+        other => Err(format!("unknown slot '{other}'")),
+    }
 }
 
 fn describe(s: &SlotConfig) -> String {

@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -63,6 +63,16 @@ impl LaunchMode {
             Self::BackgroundXephyr => "Background (Xephyr)",
         }
     }
+}
+
+/// What the "Attach models" card shows. Filled by background threads (a scan or a model test can
+/// take seconds), read by the UI thread.
+#[derive(Default, Clone)]
+struct AttachView {
+    busy: bool,
+    scanned: bool,
+    cands: Vec<crate::attach::Candidate>,
+    msg: String,
 }
 
 struct ManagedSession {
@@ -148,6 +158,7 @@ fn draft_combo(d: &(bool, bool, bool, Vec<egui::Key>)) -> String {
 
 struct JarvisNativeApp {
     handles: Arc<UiHandles>,
+    attach: Arc<Mutex<AttachView>>,
     tab: ActiveTab,
     capturing_hotkey: bool,
     /// Keys accumulated while recording: (ctrl, alt, shift, keys in press order).
@@ -175,6 +186,7 @@ impl JarvisNativeApp {
         let mut app = Self {
             handles,
             tab: opts.initial_tab,
+            attach: Arc::new(Mutex::new(AttachView::default())),
             capturing_hotkey: false,
             hotkey_draft: (false, false, false, Vec::new()),
             launch_mode: LaunchMode::LiveDesktop,
@@ -459,6 +471,64 @@ impl JarvisNativeApp {
         cfg.inputs.mic = self.handles.inputs.mic_on();
         cfg.inputs.screen = self.handles.inputs.screen_on();
         let _ = save_config(&cfg, self.handles.config_path.as_deref());
+    }
+
+    fn attach_scan(&self, ctx: &egui::Context) {
+        {
+            let Ok(mut v) = self.attach.lock() else { return };
+            if v.busy {
+                return;
+            }
+            v.busy = true;
+            v.msg = "Scanning...".into();
+        }
+        let (view, ctx) = (self.attach.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let cands = crate::attach::discover();
+            if let Ok(mut v) = view.lock() {
+                v.msg = format!("{} found", cands.len());
+                v.cands = cands;
+                v.scanned = true;
+                v.busy = false;
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// `test` runs a real request and saves nothing; otherwise the model is saved into the slot.
+    fn attach_act(&self, ctx: &egui::Context, slot: crate::attach::Slot, id: String, test: bool) {
+        {
+            let Ok(mut v) = self.attach.lock() else { return };
+            if v.busy {
+                return;
+            }
+            v.busy = true;
+            v.msg = if test { format!("Testing {}...", slot.name()) } else { "Saving...".into() };
+        }
+        let (view, ctx, path, state) = (self.attach.clone(), ctx.clone(), self.handles.config_path.clone(), self.handles.state.clone());
+        std::thread::spawn(move || {
+            let msg = if test {
+                match crate::attach::test_candidate(path.as_deref(), slot, &id) {
+                    Ok(m) => format!("[OK] {}: {m}", slot.name()),
+                    Err(e) => format!("[FAIL] {}: {e}", slot.name()),
+                }
+            } else {
+                match crate::attach::use_candidate(path.as_deref(), slot, &id) {
+                    Ok(m) => {
+                        if let Ok(mut s) = state.lock() {
+                            s.push_log("SYS", format!("Attached: {m} (applies next session)"));
+                        }
+                        format!("Saved: {m} (applies next session)")
+                    }
+                    Err(e) => e,
+                }
+            };
+            if let Ok(mut v) = view.lock() {
+                v.msg = msg;
+                v.busy = false;
+            }
+            ctx.request_repaint();
+        });
     }
 
     /// Flips the mic and/or screen input: updates the shared switches, saves them, and tells a
@@ -895,6 +965,71 @@ impl JarvisNativeApp {
                     self.set_inputs(want.0, want.1);
                 }
             });
+
+            ui.add_space(10.0);
+
+            // Attach models: plug anything already running into a slot.
+            {
+                let view = self.attach.lock().map(|v| v.clone()).unwrap_or_default();
+                let ctx = ui.ctx().clone();
+                let mut act: Option<(crate::attach::Slot, String, bool)> = None;
+                let mut scan = false;
+                card_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("ATTACH MODELS").size(10.5).strong().color(TEXT_MUTED));
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            let label = if view.busy { "Working..." } else if view.scanned { "Rescan" } else { "Scan" };
+                            if ui.add_enabled(!view.busy, egui::Button::new(RichText::new(label).size(11.5).strong())).clicked() {
+                                scan = true;
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new("Finds models and agents already running here. Changes apply when a session starts.")
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                    for c in &view.cands {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(&c.label).size(12.5).strong().color(TEXT_MAIN));
+                        let caps = [format!("{} · vision {}", c.source, c.to_json()["vision"].as_str().unwrap_or("?")), c.note.clone()]
+                            .into_iter()
+                            .filter(|t| !t.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        ui.label(RichText::new(caps).size(10.5).color(TEXT_MUTED));
+                        ui.horizontal_wrapped(|ui| {
+                            for slot in crate::attach::Slot::ALL {
+                                let fit = crate::attach::fits(slot, c);
+                                let name = match slot {
+                                    crate::attach::Slot::Brain => "Brain",
+                                    crate::attach::Slot::Stt => "STT",
+                                    crate::attach::Slot::System1 => "System 1",
+                                    crate::attach::Slot::Grounder => "Grounder",
+                                };
+                                let ok = fit.is_ok() && !view.busy;
+                                let why = fit.err().unwrap_or_else(|| "Saves it into this slot".into());
+                                if ui.add_enabled(ok, egui::Button::new(RichText::new(format!("Use as {name}")).size(11.0))).on_hover_text(&why).on_disabled_hover_text(&why).clicked() {
+                                    act = Some((slot, c.id.clone(), false));
+                                }
+                                if ui.add_enabled(ok, egui::Button::new(RichText::new("Test").size(11.0))).on_hover_text("Runs a real request, saves nothing").on_disabled_hover_text(&why).clicked() {
+                                    act = Some((slot, c.id.clone(), true));
+                                }
+                                ui.add_space(6.0);
+                            }
+                        });
+                    }
+                    if !view.msg.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(&view.msg).size(11.0).color(TEXT_MAIN));
+                    }
+                });
+                if scan {
+                    self.attach_scan(&ctx);
+                } else if let Some((slot, id, test)) = act {
+                    self.attach_act(&ctx, slot, id, test);
+                }
+            }
 
             ui.add_space(10.0);
 

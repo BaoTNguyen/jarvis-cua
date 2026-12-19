@@ -6,8 +6,10 @@ ASR GGUF that the Handy app downloads). Prints the transcript on stdout; logs go
   command = "python scripts/stt_transcribe.py {wav}"
 
 Setup: `pip install transcribe-cpp` (wheel from github.com/handy-computer/transcribe.cpp releases),
-then either set TRANSCRIBE_MODEL=<model.gguf> or let this script find a *.gguf under the Hugging
-Face cache (~/.cache/huggingface/hub). Works on Linux, macOS and Windows.
+then pass `--model <model.gguf>`, or set TRANSCRIBE_MODEL, or let this script find a *.gguf under
+the Hugging Face cache (~/.cache/huggingface/hub). Works on Linux, macOS and Windows.
+
+  python stt_transcribe.py [--model MODEL.gguf] AUDIO.wav
 """
 import array, glob, os, sys, wave
 from pathlib import Path
@@ -15,7 +17,9 @@ from pathlib import Path
 TARGET_RATE = 16000
 
 
-def find_model():
+def find_model(explicit=None):
+    if explicit:
+        return explicit
     env = os.environ.get("TRANSCRIBE_MODEL")
     if env:
         return env
@@ -60,15 +64,19 @@ def load_pcm(path):
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit("usage: stt_transcribe.py <audio.wav>")
-    import transcribe_cpp  # imported late so --help style errors stay cheap
+    argv = sys.argv[1:]
+    model = None
+    if len(argv) >= 2 and argv[0] == "--model":
+        model, argv = argv[1], argv[2:]
+    if len(argv) != 1:
+        sys.exit("usage: stt_transcribe.py [--model MODEL.gguf] <audio.wav>")
+    import transcribe_cpp  # imported late so usage errors stay cheap
 
-    pcm = load_pcm(sys.argv[1])
+    pcm = load_pcm(argv[0])
     if len(pcm) < TARGET_RATE // 10:
         print("")  # <100 ms of audio: nothing to transcribe
         return
-    with transcribe_cpp.Model(find_model()) as model, model.session() as session:
+    with transcribe_cpp.Model(find_model(model)) as m, m.session() as session:
         print(session.run(pcm).text.strip())
 
 

@@ -1,5 +1,6 @@
 //! Pure-Rust CLI entrypoint (`jarvis-live`) for duplex A/V, click-through HUD, and eval.
 
+mod attach;
 mod audio_pcm;
 mod inputs;
 mod stream_conn;
@@ -42,7 +43,8 @@ fn print_help() {
            jarvis-live init [--force]                   Auto-discover active models (local, cloud API, or seat) -> ~/.config/jarvis-cua/config.toml\n\
            jarvis-live configure [--config PATH] [--seat] [--brain-url URL] [--brain-model ID] [--brain-key-env ENV] [--brain-mode standard|omni|seat] [--stt-url URL] [--stt-key-env ENV] [--system1-url URL] [--system1-model ID] [--grounder-url URL] [--grounder-model ID] [--hotkey KEY] [--allow-control] [--deny-control]\n\
            jarvis-live ui [--config PATH] [--port N] [--demo] [--tab live|history] [--web] [--screenshot PATH]  Launch the native GPU Control Panel & History/Flame Graph UI\n\
-           jarvis-live doctor [--config PATH]           Probe all configured model slots (brain/stt/system1/grounder)\n\
+           jarvis-live attach [list [--json] | use <slot> <id> | test <slot> <id>] [--config PATH]  Find running models/agents/speech models and plug them into a slot
+\n           jarvis-live doctor [--config PATH]           Probe all configured model slots (brain/stt/system1/grounder)\n\
            jarvis-live mcp-config [--config PATH]       Print ready-to-paste MCP client JSON for jarvis-mcp\n\
            jarvis-live duplex [--config PATH] [--omni] [--live] [--background] [--hud] [--stdin] [--audio-device DEV] [--run-dir DIR] [--save-frames] [--exit-on-done] [--task \"...\"] [--endpoint URL] [--model ID] [--gliner-url URL] [--omniparser-url URL] [--grounder-url URL] [--grounder-model ID] [--stt-url URL] [--max-turns N]\n\
            jarvis-live harness --task \"...\" [--barge-in \"...\"] [--barge-in-delay-secs S] [--voice slt|rms|awb|kal16] [--speech-profile clean|natural|stutter|noisy_room] [--tts-url URL] [--ambient-noise F] [--text-only] [--max-turns N] [--timeout-secs S] [--min-screen-changes N] [--max-wer F] [--max-wall-ms MS] [--verify-act-contains STR] [--verify-file-exists PATH] [--verify-window-title STR] [--out-dir DIR]\n\
@@ -677,6 +679,9 @@ fn main() {
                     std::process::exit(2);
                 }
             }
+        }
+        "attach" => {
+            std::process::exit(attach::cli(args.collect()));
         }
         "mic-stream" => {
             // Internal: raw 16 kHz mono s16le microphone stream for the voice pipeline (Windows/macOS).

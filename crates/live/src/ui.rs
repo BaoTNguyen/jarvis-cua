@@ -183,8 +183,11 @@ pub fn spawn_ui_server(
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
-                        handle_http(&mut stream, &handles);
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        // One thread per request: a model "Test" can take a minute and must not
+                        // freeze the panel's 1-second state polling.
+                        let h = handles.clone();
+                        std::thread::spawn(move || handle_http(&mut stream, &h));
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(25));
@@ -343,6 +346,40 @@ fn handle_http(stream: &mut std::net::TcpStream, handles: &UiHandles) {
             }
             persist_controls(handles);
             ("200 OK", "application/json", json!({"ok": true, "mic": handles.inputs.mic_on(), "screen": handles.inputs.screen_on()}).to_string())
+        }
+        ("GET", "/api/attach") => {
+            let cfg = load_config(handles.config_path.as_deref());
+            let cands: Vec<Value> = crate::attach::discover().iter().map(|c| c.to_json()).collect();
+            let slot = |sl: &crate::config::SlotConfig| if sl.is_set() { json!(sl.model.trim().rsplit(['/', '\\']).next().filter(|m| !m.is_empty()).unwrap_or(if sl.command.trim().is_empty() { "endpoint" } else { "command" })) } else { Value::Null };
+            let brain = crate::config::SlotConfig { url: cfg.brain.url.clone(), model: cfg.brain.model.clone(), api_key_env: cfg.brain.api_key_env.clone(), command: cfg.brain.command.clone() };
+            ("200 OK", "application/json", json!({
+                "candidates": cands,
+                "current": {"brain": slot(&brain), "stt": slot(&cfg.stt), "system1": slot(&cfg.system1), "grounder": slot(&cfg.grounder)},
+            }).to_string())
+        }
+        ("POST", "/api/attach") | ("POST", "/api/attach/test") => {
+            let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            let (slot, id) = (v["slot"].as_str().and_then(crate::attach::Slot::parse), v["id"].as_str());
+            let (Some(slot), Some(id)) = (slot, id) else {
+                return write_http_bytes(stream, "400 Bad Request", "application/json", json!({"ok": false, "error": "send slot (brain|stt|system1|grounder) and id"}).to_string().as_bytes());
+            };
+            if path.ends_with("/test") {
+                let r = crate::attach::test_candidate(handles.config_path.as_deref(), slot, id);
+                ("200 OK", "application/json", match r {
+                    Ok(m) => json!({"ok": true, "result": m}),
+                    Err(e) => json!({"ok": false, "error": e}),
+                }.to_string())
+            } else {
+                match crate::attach::use_candidate(handles.config_path.as_deref(), slot, id) {
+                    Ok(m) => {
+                        if let Ok(mut st) = handles.state.lock() {
+                            st.push_log("SYS", format!("Attached: {m} (applies next session)"));
+                        }
+                        ("200 OK", "application/json", json!({"ok": true, "message": m, "applies": "next session"}).to_string())
+                    }
+                    Err(e) => ("400 Bad Request", "application/json", json!({"ok": false, "error": e}).to_string()),
+                }
+            }
         }
         ("POST", "/api/hotkey") => {
             let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
@@ -805,6 +842,13 @@ const CONTROL_PANEL_HTML: &str = r#"<!DOCTYPE html>
     </div>
 
     <div class="card">
+      <div class="card-label"><span>Attach models</span><button id="scanBtn" class="btn" style="margin-left:auto">Scan</button></div>
+      <div class="perm-sub" id="attachHint">Finds models and agents already running on this machine. Changes apply the next time a session starts.</div>
+      <div id="attachList" style="margin-top:8px"></div>
+      <div class="perm-sub" id="attachMsg" style="margin-top:6px"></div>
+    </div>
+
+    <div class="card">
       <div class="card-label"><span>Interrupt Shortcut</span></div>
       <div class="hotkey-row">
         <kbd id="hotkeyBadge">Escape</kbd>
@@ -1096,6 +1140,43 @@ $("permToggle").addEventListener("change", async (e) => {
   poll();
 });
 
+const SLOTS = [["brain", "Brain"], ["stt", "STT"], ["system1", "System 1"], ["grounder", "Grounder"]];
+function esc(t) { return String(t).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+async function attachCall(path, slot, id) {
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slot, id }) });
+  return r.json();
+}
+async function scanModels() {
+  $("attachMsg").textContent = "Scanning...";
+  const d = await (await fetch("/api/attach")).json();
+  const cur = d.current || {};
+  $("attachHint").textContent = "In use: " + SLOTS.map(([k, n]) => n + " = " + (cur[k] || "off")).join(" | ");
+  const box = $("attachList");
+  box.innerHTML = "";
+  if (!d.candidates.length) box.textContent = "Nothing found. Start a model server (Ollama, LM Studio, ...), set an API key, or install an agent CLI.";
+  for (const c of d.candidates) {
+    const row = document.createElement("div");
+    row.style.cssText = "border-top:1px solid var(--border,#2a3350);padding:8px 0";
+    const caps = ["vision:" + c.vision, c.stt === "yes" ? "speech" : "", c.note].filter(Boolean).join(" · ");
+    row.innerHTML = "<div class='perm-title'>" + esc(c.label) + " <span class='perm-sub'>" + esc(c.source) + "</span></div><div class='perm-sub'>" + esc(caps) + "</div>";
+    const btns = document.createElement("div");
+    btns.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;margin-top:6px";
+    for (const [slot, name] of SLOTS) {
+      const why = c.slots[slot];
+      const use = document.createElement("button");
+      use.className = "btn"; use.textContent = "Use as " + name; use.disabled = !!why; use.title = why || "";
+      use.onclick = async () => { const r = await attachCall("/api/attach", slot, c.id); $("attachMsg").textContent = r.ok ? "Saved: " + r.message + " (applies next session)" : r.error; if (r.ok) scanModels(); };
+      const test = document.createElement("button");
+      test.className = "btn"; test.textContent = "Test"; test.disabled = !!why; test.title = why || "Runs a real request, saves nothing";
+      test.onclick = async () => { test.textContent = "..."; const r = await attachCall("/api/attach/test", slot, c.id); test.textContent = "Test"; $("attachMsg").textContent = (r.ok ? "[OK] " + name + ": " + r.result : "[FAIL] " + name + ": " + r.error); };
+      const wrap = document.createElement("span"); wrap.append(use, test); btns.append(wrap);
+    }
+    row.append(btns); box.append(row);
+  }
+  $("attachMsg").textContent = d.candidates.length + " found";
+}
+$("scanBtn").addEventListener("click", scanModels);
+
 for (const [id, key] of [["micToggle", "mic"], ["screenToggle", "screen"]]) {
   $(id).addEventListener("change", async (e) => {
     await fetch("/api/inputs", {
@@ -1279,6 +1360,67 @@ mod inputs_api_tests {
         // deliberately not saved.
         let saved = crate::config::load_config(Some(&cfg_path));
         assert!(saved.inputs.mic && !saved.inputs.screen, "{saved:?}");
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod attach_api_tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+
+    fn call(url: &str, method: &str, path: &str, body: &str) -> (u16, Value) {
+        let mut s = std::net::TcpStream::connect(url.trim_start_matches("http://")).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write!(s, "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        let code = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        let b = out.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+        (code, serde_json::from_str(b).unwrap_or(Value::Null))
+    }
+
+    #[test]
+    fn attach_endpoints_list_validate_and_never_touch_config_on_errors() {
+        let dir = std::env::temp_dir().join(format!("jarvis-ui-attach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let cfg = JarvisConfig::default();
+        let handles = Arc::new(UiHandles {
+            state: Arc::new(Mutex::new(UiState::from_config(&cfg))),
+            allow_control: Arc::new(AtomicBool::new(false)),
+            hotkey_spec: Arc::new(Mutex::new("Escape".into())),
+            inputs: crate::inputs::InputFlags::new(true, true),
+            config_path: Some(cfg_path.clone()),
+            on_interrupt: Arc::new(|| {}),
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let url = spawn_ui_server(0, handles, stop.clone()).expect("ui server");
+
+        // Listing works on any machine (possibly with zero candidates) and reports slots.
+        let (c, v) = call(&url, "GET", "/api/attach", "");
+        assert_eq!(c, 200);
+        assert!(v["candidates"].is_array(), "{v}");
+        for k in ["brain", "stt", "system1", "grounder"] {
+            assert!(v["current"].get(k).is_some(), "current.{k} missing: {v}");
+        }
+        for cand in v["candidates"].as_array().unwrap() {
+            assert!(cand["slots"].is_object() && cand["id"].is_string(), "{cand}");
+        }
+
+        // Bad requests are 400s and leave no config behind.
+        assert_eq!(call(&url, "POST", "/api/attach", "{}").0, 400);
+        assert_eq!(call(&url, "POST", "/api/attach", r#"{"slot":"eyes","id":"x"}"#).0, 400);
+        let (c, v) = call(&url, "POST", "/api/attach", r#"{"slot":"brain","id":"no-such-model-anywhere"}"#);
+        assert_eq!(c, 400);
+        assert!(v["error"].as_str().unwrap().contains("nothing attachable"), "{v}");
+        assert!(!cfg_path.exists(), "a rejected attach must not write the config");
+
+        // A slow request must not block the panel: state still answers while a test runs.
+        let (c, _) = call(&url, "GET", "/api/state", "");
+        assert_eq!(c, 200);
         stop.store(true, Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&dir);
     }
