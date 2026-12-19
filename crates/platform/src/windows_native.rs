@@ -31,7 +31,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
     VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME,
     VK_LEFT, VK_LWIN, VK_MBUTTON, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
-    VK_SPACE, VK_TAB, VK_UP, VK_XBUTTON1, VK_XBUTTON2, VkKeyScanW,
+    VK_SPACE, VK_TAB, VK_UP, VK_XBUTTON1, VK_XBUTTON2, VkKeyScanW, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC_EX,
+    MapVirtualKeyW,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -352,15 +353,42 @@ pub fn key_to_vk(key: Key) -> Option<(u16, bool)> {
     })
 }
 
+/// Hardware scan code for a virtual key on the active layout, plus whether it is an extended
+/// (`E0`-prefixed) key such as the arrows, Home/End, PageUp/PageDown and Delete.
+pub fn scan_for(vk: u16) -> Option<(u16, bool)> {
+    // SAFETY: pure lookup against the active keyboard layout.
+    let r = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX) };
+    if r & 0xFF == 0 {
+        return None;
+    }
+    Some(((r & 0xFF) as u16, (r >> 8) & 0xFF == 0xE0))
+}
+
+/// A key press/release the way a physical keyboard delivers it: with a hardware scan code.
+/// Browsers derive `KeyboardEvent.code` from the scan code, and many web apps (e.g. games) match
+/// on `e.code == "ArrowDown"`: a virtual-key-only event gives them an empty `code`, so the key
+/// is silently ignored even though shortcuts such as Ctrl+T (which use the virtual key) work.
 fn key_event(vk: u16, extended: bool, down: bool) -> INPUT {
     let mut flags = KEYBD_EVENT_FLAGS(0);
-    if extended {
-        flags |= KEYEVENTF_EXTENDEDKEY;
-    }
     if !down {
         flags |= KEYEVENTF_KEYUP;
     }
-    key_input(vk, 0, flags)
+    match scan_for(vk) {
+        Some((scan, ext)) => {
+            flags |= KEYEVENTF_SCANCODE;
+            if ext || extended {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            key_input(vk, scan, flags)
+        }
+        // No scan code on this layout: fall back to a virtual-key-only event.
+        None => {
+            if extended {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            key_input(vk, 0, flags)
+        }
+    }
 }
 
 fn resolve_key(name: &str) -> Result<(u16, bool), String> {
@@ -693,6 +721,29 @@ mod tests {
         assert_eq!(key_to_vk(Key::F(25)), None);
         assert_eq!(key_to_vk(Key::Ctrl), Some((0x11, false)));
         assert_eq!(key_to_vk(Key::Super), Some((0x5B, true)));
+    }
+
+    #[test]
+    fn keys_carry_hardware_scan_codes_so_browsers_report_event_code() {
+        // Set-1 scan codes, identical on all standard layouts for these keys.
+        // (Arrow scan codes are shared with numpad 8/2/4/6; the EXTENDED flag is what tells them
+        // apart, and `key_to_vk` supplies it, so only the scan code is asserted here.)
+        for (vk, sc) in [(VK_DOWN.0, 0x50), (VK_UP.0, 0x48), (VK_LEFT.0, 0x4B), (VK_RIGHT.0, 0x4D), (VK_RETURN.0, 0x1C), (VK_CONTROL.0, 0x1D), (VK_ESCAPE.0, 0x01)] {
+            assert_eq!(scan_for(vk).map(|(s, _)| s), Some(sc), "vk {vk:#x}");
+        }
+        // Every arrow is declared extended by the key table.
+        for k in [Key::Up, Key::Down, Key::Left, Key::Right, Key::Home, Key::End, Key::PageUp, Key::PageDown, Key::Delete] {
+            assert!(key_to_vk(k).unwrap().1, "{k:?} must be an extended key");
+        }
+        // The emitted INPUT really uses the scan code and marks arrows as extended.
+        let down = key_event(VK_DOWN.0, true, true);
+        // SAFETY: we just built a keyboard INPUT.
+        let ki = unsafe { down.Anonymous.ki };
+        assert_eq!(ki.wScan, 0x50);
+        assert!(ki.dwFlags.contains(KEYEVENTF_SCANCODE) && ki.dwFlags.contains(KEYEVENTF_EXTENDEDKEY));
+        assert!(!ki.dwFlags.contains(KEYEVENTF_KEYUP));
+        let up = key_event(VK_DOWN.0, true, false);
+        assert!(unsafe { up.Anonymous.ki }.dwFlags.contains(KEYEVENTF_KEYUP));
     }
 
     #[test]
