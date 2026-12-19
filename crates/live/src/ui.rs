@@ -218,13 +218,43 @@ fn write_http_bytes(
     let _ = stream.flush();
 }
 
+/// Reads one HTTP request: headers, then exactly `Content-Length` body bytes. A client may send the
+/// headers and the body in separate TCP packets (PowerShell's Invoke-RestMethod does), so a single
+/// `read()` can return a request whose body has not arrived yet.
+fn read_request(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
+    const MAX: usize = 256 * 1024;
+    let mut data: Vec<u8> = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(head_end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&data[..head_end]).to_ascii_lowercase();
+            let want = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                .unwrap_or(0)
+                .min(MAX);
+            if data.len() >= head_end + 4 + want {
+                return Some(data);
+            }
+        }
+        if data.len() > MAX {
+            return Some(data);
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return (!data.is_empty()).then_some(data),
+            Ok(n) => data.extend_from_slice(&chunk[..n]),
+            // Timed out waiting for more: handle what we have (e.g. a GET with no body).
+            Err(_) => return (!data.is_empty()).then_some(data),
+        }
+    }
+}
+
 fn handle_http(stream: &mut std::net::TcpStream, handles: &UiHandles) {
-    let mut buf = [0u8; 8192];
-    let n = match stream.read(&mut buf) {
-        Ok(0) | Err(_) => return,
-        Ok(n) => n,
+    let raw = match read_request(stream) {
+        Some(r) => r,
+        None => return,
     };
-    let req = String::from_utf8_lossy(&buf[..n]);
+    let req = String::from_utf8_lossy(&raw);
     let mut lines = req.lines();
     let first = lines.next().unwrap_or("");
     let mut parts = first.split_whitespace();
@@ -1349,6 +1379,23 @@ mod inputs_api_tests {
         let v: Value = serde_json::from_str(&b).unwrap();
         assert_eq!(v["inputs"], json!({"mic": false, "screen": false}));
 
+        // A client may send headers and body in separate packets (PowerShell does).
+        {
+            use std::io::Write as _;
+            let mut sck = std::net::TcpStream::connect(url.trim_start_matches("http://")).unwrap();
+            sck.set_nodelay(true).unwrap();
+            sck.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let body = r#"{"mic":false}"#;
+            write!(sck, "POST /api/inputs HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            sck.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(150)); // body arrives in a later packet
+            sck.write_all(body.as_bytes()).unwrap();
+            let mut out = String::new();
+            let _ = std::io::Read::read_to_string(&mut sck, &mut out);
+            assert!(out.contains("200 OK"), "split-packet POST failed: {out}");
+            inputs.set(Some(true), Some(false));
+        }
+
         // Nothing to change is a client error, and must not alter anything.
         let (c, _) = request(&url, "POST", "/api/inputs", "{}");
         assert_eq!(c, 400);
@@ -1356,10 +1403,10 @@ mod inputs_api_tests {
         assert_eq!(c, 400);
 
         // Saved to the config file we passed, and reloadable.
-        // The last persisted change was {screen:false, mic:true}; the direct flag flip above is
-        // deliberately not saved.
+        // The last persisted change was the split-packet POST {mic:false} while screen was off;
+        // the direct flag flips in this test are deliberately not saved.
         let saved = crate::config::load_config(Some(&cfg_path));
-        assert!(saved.inputs.mic && !saved.inputs.screen, "{saved:?}");
+        assert!(!saved.inputs.mic && !saved.inputs.screen, "{saved:?}");
         stop.store(true, Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&dir);
     }
