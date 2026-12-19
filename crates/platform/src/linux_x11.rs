@@ -1236,12 +1236,18 @@ fn spawn_detached(bin: &str, args: &[String], display_override: Option<&str>) ->
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("MOZ_NO_REMOTE"); // would break the isolated browser's per-profile remoting
     }
-    cmd.args(args)
+    let mut child = cmd
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("failed to launch {bin}: {e}"))?;
+    // Dropping a `Child` never reaps it, so every app the agent opened and later closed would stay
+    // a zombie for the life of this (long-running) server. One parked thread per app reaps it.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
 
