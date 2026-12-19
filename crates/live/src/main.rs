@@ -1,5 +1,8 @@
 //! Pure-Rust CLI entrypoint (`jarvis-live`) for duplex A/V, click-through HUD, and eval.
 
+mod audio_pcm;
+#[cfg(not(target_os = "linux"))]
+mod mic;
 mod config;
 mod duplex;
 mod eval;
@@ -660,6 +663,33 @@ fn main() {
                     eprintln!("[jarvis-live] eval error: {err}");
                     std::process::exit(2);
                 }
+            }
+        }
+        "mic-stream" => {
+            // Internal: raw 16 kHz mono s16le microphone stream for the voice pipeline (Windows/macOS).
+            #[cfg(not(target_os = "linux"))]
+            {
+                let (mut device, mut list) = (String::new(), false);
+                while let Some(a) = args.next() {
+                    match a.as_str() {
+                        "--device" => device = args.next().unwrap_or_default(),
+                        "--list" => list = true,
+                        _ => {}
+                    }
+                }
+                if list {
+                    for d in mic::list_devices() {
+                        println!("{d}");
+                    }
+                } else if let Err(e) = mic::stream_to_stdout(&device) {
+                    eprintln!("[mic-stream] {e}");
+                    std::process::exit(2);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                eprintln!("mic-stream is not used on Linux; voice capture uses parecord/arecord/pw-record");
+                std::process::exit(2);
             }
         }
         "listen" => {

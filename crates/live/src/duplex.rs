@@ -949,7 +949,29 @@ pub fn run_stt(wav: &Path, stt: &SlotConfig) -> Result<String, String> {
         .ok_or_else(|| format!("STT {url} returned no JSON \"text\": {}", body.chars().take(200).collect::<String>()))
 }
 
-fn pick_audio_cmd(device: &str) -> Option<(&'static str, Vec<String>)> {
+/// Picks the microphone capture command: returns `(program, args)` producing raw 16 kHz mono
+/// s16le on stdout. Windows/macOS use this binary's own `mic-stream` (WASAPI/CoreAudio);
+/// Linux uses parecord, then arecord, then pw-record.
+fn pick_audio_cmd(device: &str) -> Option<(String, Vec<String>)> {
+    let dev = device.trim();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let exe = std::env::current_exe().ok()?;
+        let mut args = vec!["mic-stream".to_string()];
+        if !dev.is_empty() {
+            args.push("--device".into());
+            args.push(dev.into());
+        }
+        Some((exe.to_string_lossy().into_owned(), args))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        pick_linux_audio_cmd(dev).map(|(b, a)| (b.to_string(), a))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pick_linux_audio_cmd(device: &str) -> Option<(&'static str, Vec<String>)> {
     let dev = device.trim();
     let candidates: [(&'static str, Vec<String>); 3] = [
         (
@@ -1500,7 +1522,7 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
         thread::Builder::new()
             .name("jarvis-duplex-audio".into())
             .spawn(move || {
-                if let Ok(mut child) = Command::new(bin)
+                if let Ok(mut child) = Command::new(&bin)
                     .args(&cmd_args)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
@@ -2804,7 +2826,7 @@ pub fn run_listen_once(vad_rms: u32, vad_silence_ms: u64, stt: &SlotConfig) -> R
     let silence_limit = ((vad_silence_ms.max(120)) / 40) as u32;
     let (bin, cmd_args) = pick_audio_cmd("")
         .ok_or_else(|| "no parecord/arecord/pw-record found for voice capture".to_string())?;
-    let mut child = Command::new(bin)
+    let mut child = Command::new(&bin)
         .args(&cmd_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
