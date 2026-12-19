@@ -38,14 +38,17 @@ use crate::llm::{
 };
 use crate::mcp_client::McpClient;
 
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
+use crate::stream_conn::StreamConn;
 
 pub struct DuplexArgs {
     pub live: bool,
     pub background: bool,
     pub hud: bool,
     pub stdin_mode: bool,
+    /// Initial state of the hands-free voice input (toggleable live).
+    pub mic_on: bool,
+    /// Initial state of the screen input (toggleable live).
+    pub screen_on: bool,
     pub vad_rms: u32,
     pub vad_silence_ms: u64,
     pub stream_socket: String,
@@ -1041,8 +1044,7 @@ fn pick_linux_audio_cmd(device: &str) -> Option<(&'static str, Vec<String>)> {
     None
 }
 
-#[cfg(unix)]
-fn send_stream_control(writer: &Mutex<Option<UnixStream>>, kind: &str) {
+fn send_stream_control(writer: &Mutex<Option<StreamConn>>, kind: &str) {
     if let Ok(mut guard) = writer.lock()
         && let Some(ref mut stream) = *guard
     {
@@ -1062,12 +1064,14 @@ fn spawn_background_job(
     api_key: String,
     system1: SlotConfig,
     ev_tx: mpsc::Sender<Event>,
+    inputs: Arc<crate::inputs::InputFlags>,
 ) {
     thread::Builder::new()
         .name(format!("jarvis-bg-job-{job_id}"))
         .spawn(move || {
             let run = (|| -> Result<String, String> {
                 let bg_mcp = McpClient::spawn(&["--background".into()])?;
+                bg_mcp.set_input_gate(inputs);
                 bg_mcp.call("initialize", json!({}))?;
                 let mut history = Vec::new();
                 let gliner_hint = query_gliner(&system1, &task);
@@ -1302,6 +1306,9 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
     mcp_args.extend(crate::config::grounder_mcp_args(&args.grounder));
 
     let mcp = Arc::new(McpClient::spawn(&mcp_args)?);
+    // Typed-only sessions (`--stdin`) start with the mic off; either input can be toggled later.
+    let inputs = crate::inputs::InputFlags::new(args.mic_on && !args.stdin_mode, args.screen_on);
+    mcp.set_input_gate(inputs.clone());
     let _ = mcp.call("initialize", json!({}))?;
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -1349,6 +1356,7 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
             state: ui_state.clone(),
             allow_control: allow_control_flag.clone(),
             hotkey_spec: hotkey_spec.clone(),
+            inputs: inputs.clone(),
             config_path: args.config_path.clone(),
             on_interrupt: Arc::new(move || {
                 gen_ui.fetch_add(1, Ordering::Relaxed);
@@ -1425,23 +1433,33 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
             .ok();
     }
 
-    #[cfg(unix)]
-    let stream_writer: Arc<Mutex<Option<UnixStream>>> = Arc::new(Mutex::new(None));
+    let stream_writer: Arc<Mutex<Option<StreamConn>>> = Arc::new(Mutex::new(None));
 
     // Track 1: Change-gated video receiver
-    #[cfg(unix)]
     {
         let sock = args.stream_socket.clone();
         let stop_v = stop.clone();
         let stats_v = stats.clone();
         let frame_v = latest_frame.clone();
         let writer_v = stream_writer.clone();
+        let inputs_v = inputs.clone();
 
         thread::Builder::new()
             .name("jarvis-duplex-video".into())
             .spawn(move || {
                 while !stop_v.load(Ordering::Relaxed) {
-                    let Ok(stream) = UnixStream::connect(&sock) else {
+                    // Screen off: hold no connection (the server stops capturing when it closes).
+                    if !inputs_v.screen_on() {
+                        if let Ok(mut g) = writer_v.lock() {
+                            *g = None;
+                        }
+                        if let Ok(mut f) = frame_v.lock() {
+                            *f = None;
+                        }
+                        thread::sleep(Duration::from_millis(150));
+                        continue;
+                    }
+                    let Ok(stream) = StreamConn::connect(&sock) else {
                         thread::sleep(Duration::from_millis(100));
                         continue;
                     };
@@ -1452,7 +1470,7 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                     }
                     let reader = BufReader::new(stream);
                     for line in reader.lines() {
-                        if stop_v.load(Ordering::Relaxed) {
+                        if stop_v.load(Ordering::Relaxed) || !inputs_v.screen_on() {
                             break;
                         }
                         let Ok(raw) = line else { break };
@@ -1478,7 +1496,7 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
     } else {
         std::env::var("JARVIS_AUDIO_DEVICE").unwrap_or_default()
     };
-    if !args.stdin_mode && let Some((bin, cmd_args)) = pick_audio_cmd(&audio_dev) {
+    if let Some((bin, cmd_args)) = pick_audio_cmd(&audio_dev) {
         let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<u8>>();
         let ev_stt = ev_tx.clone();
         let stt_cfg = args.stt.clone();
@@ -1518,10 +1536,19 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
         let speaking_a = user_speaking.clone();
         let vad_rms = args.vad_rms;
         let silence_limit = ((args.vad_silence_ms.max(120)) / 40) as u32;
+        let inputs_a = inputs.clone();
 
         thread::Builder::new()
             .name("jarvis-duplex-audio".into())
             .spawn(move || {
+              // The capture device is only open while the mic input is on; toggling it off closes
+              // the device (no OS recording indicator) and toggling it on re-calibrates.
+              while !stop_a.load(Ordering::Relaxed) {
+                if !inputs_a.mic_on() {
+                    speaking_a.store(false, Ordering::Relaxed);
+                    thread::sleep(Duration::from_millis(120));
+                    continue;
+                }
                 if let Ok(mut child) = Command::new(&bin)
                     .args(&cmd_args)
                     .stdout(Stdio::piped())
@@ -1551,8 +1578,13 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                         fast_silence * 40,
                         long_silence * 40
                     );
-                    while !stop_a.load(Ordering::Relaxed) {
+                    while !stop_a.load(Ordering::Relaxed) && inputs_a.mic_on() {
                         if out.read_exact(&mut buf).is_err() {
+                            // Device vanished or access was denied: switch the input off visibly
+                            // instead of silently looping; the user can toggle it back on.
+                            eprintln!("[duplex/audio] capture stopped (device unavailable); mic input switched off");
+                            inputs_a.mic.store(false, Ordering::Relaxed);
+                            eprintln!("[duplex/inputs] mic=false screen={}", inputs_a.screen_on());
                             break;
                         }
                         stats_a.audio_chunks.fetch_add(1, Ordering::Relaxed);
@@ -1637,7 +1669,13 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                     }
                     let _ = child.kill();
                     let _ = child.wait();
+                    speaking_a.store(false, Ordering::Relaxed);
+                } else {
+                    eprintln!("[duplex/audio] cannot start microphone capture; mic input switched off");
+                    inputs_a.mic.store(false, Ordering::Relaxed);
+                    eprintln!("[duplex/inputs] mic=false screen={}", inputs_a.screen_on());
                 }
+              }
             })
             .map_err(|e| format!("audio thread spawn failed: {e}"))?;
     }
@@ -1646,6 +1684,7 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
     {
         let stop_s = stop.clone();
         let ev_s = ev_tx.clone();
+        let inputs_s = inputs.clone();
         thread::Builder::new()
             .name("jarvis-duplex-stdin".into())
             .spawn(move || {
@@ -1657,6 +1696,11 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                     let Ok(raw) = line else { break };
                     let trimmed = raw.trim();
                     if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some((mic, screen)) = crate::inputs::parse_control(trimmed) {
+                        inputs_s.set(mic, screen);
+                        eprintln!("[duplex/inputs] mic={} screen={}", inputs_s.mic_on(), inputs_s.screen_on());
                         continue;
                     }
                     if trimmed.eq_ignore_ascii_case("quit")
@@ -1752,7 +1796,6 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                     eprintln!(
                         "[duplex/stop] physical mouse movement ({dist_px}px) stopped operation — reset to Listening"
                     );
-                    #[cfg(unix)]
                     send_stream_control(&stream_writer, "reset_kill");
                     cur_task.clear();
                     pending_steps.clear();
@@ -1781,7 +1824,6 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                     eprintln!(
                         "[duplex/stop] interrupt shortcut ({hotkey}) stopped operation — reset to Listening"
                     );
-                    #[cfg(unix)]
                     send_stream_control(&stream_writer, "reset_kill");
                     cur_task.clear();
                     pending_steps.clear();
@@ -1847,7 +1889,6 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                             })
                         );
                     }
-                    #[cfg(unix)]
                     send_stream_control(&stream_writer, "reset_kill");
                     state = if cur_task.is_empty() {
                         set_hud("LIVE", "Listening...");
@@ -1859,7 +1900,6 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                 }
                 Event::VoiceAudioOmni { wav_b64, duration_ms } => {
                     eprintln!("[duplex/omni] captured {duration_ms:.0} ms direct audio for omni brain");
-                    #[cfg(unix)]
                     send_stream_control(&stream_writer, "reset_kill");
                     pending_omni_audio = Some(wav_b64);
                     if cur_task.is_empty() {
@@ -1908,7 +1948,6 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                         text.clone(),
                         true,
                     );
-                    #[cfg(unix)]
                     send_stream_control(&stream_writer, "reset_kill");
 
                     if is_stop_word(&text) {
@@ -1955,6 +1994,7 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                             args.api_key.clone(),
                             args.system1.clone(),
                             ev_tx.clone(),
+                            inputs.clone(),
                         );
                         state = if cur_task.is_empty() {
                             SessionState::Idle
@@ -2130,7 +2170,6 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                 }
                 Event::StdinLine(line) => {
                     eprintln!("[duplex/steer] {line}");
-                    #[cfg(unix)]
                     send_stream_control(&stream_writer, "reset_kill");
                     if is_stop_word(&line) {
                         cur_task.clear();
@@ -2157,6 +2196,7 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                             args.api_key.clone(),
                             args.system1.clone(),
                             ev_tx.clone(),
+                            inputs.clone(),
                         );
                         continue;
                     }

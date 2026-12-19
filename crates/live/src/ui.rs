@@ -155,6 +155,8 @@ pub struct UiHandles {
     pub state: Arc<Mutex<UiState>>,
     pub allow_control: Arc<AtomicBool>,
     pub hotkey_spec: Arc<Mutex<String>>,
+    /// Live mic/screen switches shared with the capture threads.
+    pub inputs: Arc<crate::inputs::InputFlags>,
     pub config_path: Option<PathBuf>,
     pub on_interrupt: Arc<dyn Fn() + Send + Sync>,
 }
@@ -290,7 +292,13 @@ fn handle_http(stream: &mut std::net::TcpStream, handles: &UiHandles) {
             let payload = handles
                 .state
                 .lock()
-                .map(|s| s.to_json().to_string())
+                .map(|s| {
+                    let mut v = s.to_json();
+                    // Live truth comes from the shared switches (a capture thread may have
+                    // switched an input off on its own, e.g. the microphone vanished).
+                    v["inputs"] = json!({"mic": handles.inputs.mic_on(), "screen": handles.inputs.screen_on()});
+                    v.to_string()
+                })
                 .unwrap_or_else(|_| "{}".into());
             ("200 OK", "application/json", payload)
         }
@@ -316,6 +324,25 @@ fn handle_http(stream: &mut std::net::TcpStream, handles: &UiHandles) {
             }
             persist_controls(handles);
             ("200 OK", "application/json", json!({"ok": true, "allow_control": allowed}).to_string())
+        }
+        ("POST", "/api/inputs") => {
+            let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            let (mic, screen) = (v.get("mic").and_then(|b| b.as_bool()), v.get("screen").and_then(|b| b.as_bool()));
+            if mic.is_none() && screen.is_none() {
+                return write_http_bytes(stream, "400 Bad Request", "application/json", json!({"ok": false, "error": "send mic and/or screen as booleans"}).to_string().as_bytes());
+            }
+            handles.inputs.set(mic, screen);
+            if let Ok(mut st) = handles.state.lock() {
+                let f = |b: bool| if b { "ON" } else { "OFF" };
+                if let Some(m) = mic {
+                    st.push_log("SYS", format!("Hands-free voice {}", f(m)));
+                }
+                if let Some(sc) = screen {
+                    st.push_log("SYS", format!("Screen input {}", f(sc)));
+                }
+            }
+            persist_controls(handles);
+            ("200 OK", "application/json", json!({"ok": true, "mic": handles.inputs.mic_on(), "screen": handles.inputs.screen_on()}).to_string())
         }
         ("POST", "/api/hotkey") => {
             let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
@@ -368,6 +395,8 @@ fn persist_controls(handles: &UiHandles) {
     if let Ok(st) = handles.state.lock() {
         cfg.controls.keep_log = st.keep_log;
     }
+    cfg.inputs.mic = handles.inputs.mic_on();
+    cfg.inputs.screen = handles.inputs.screen_on();
     let _ = save_config(&cfg, handles.config_path.as_deref());
 }
 
@@ -752,6 +781,30 @@ const CONTROL_PANEL_HTML: &str = r#"<!DOCTYPE html>
     </div>
 
     <div class="card">
+      <div class="card-label"><span>Inputs</span></div>
+      <div class="perm-row">
+        <div>
+          <div class="perm-title" id="micTitle">Hands-free voice: off</div>
+          <div class="perm-sub" id="micSub">Microphone is closed. Type commands instead.</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="micToggle" />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="perm-row" style="margin-top:10px">
+        <div>
+          <div class="perm-title" id="screenTitle">Screen: off</div>
+          <div class="perm-sub" id="screenSub">No model can see the screen.</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="screenToggle" />
+          <span class="slider"></span>
+        </label>
+      </div>
+    </div>
+
+    <div class="card">
       <div class="card-label"><span>Interrupt Shortcut</span></div>
       <div class="hotkey-row">
         <kbd id="hotkeyBadge">Escape</kbd>
@@ -1043,6 +1096,17 @@ $("permToggle").addEventListener("change", async (e) => {
   poll();
 });
 
+for (const [id, key] of [["micToggle", "mic"], ["screenToggle", "screen"]]) {
+  $(id).addEventListener("change", async (e) => {
+    await fetch("/api/inputs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ [key]: e.target.checked })
+    });
+    poll();
+  });
+}
+
 $("keepLogToggle").addEventListener("change", async (e) => {
   await fetch("/api/keep-log", {
     method: "POST",
@@ -1072,6 +1136,14 @@ function renderState(s) {
   $("permSub").textContent = s.allow_control
     ? "Jarvis can click, type, and navigate for you."
     : "Grant access before Jarvis drives mouse & keyboard.";
+
+  const inp = s.inputs || { mic: false, screen: false };
+  $("micToggle").checked = !!inp.mic;
+  $("micTitle").textContent = inp.mic ? "Hands-free voice: on" : "Hands-free voice: off";
+  $("micSub").textContent = inp.mic ? "Listening on the microphone. Just speak." : "Microphone is closed. Type commands instead.";
+  $("screenToggle").checked = !!inp.screen;
+  $("screenTitle").textContent = inp.screen ? "Screen: on" : "Screen: off";
+  $("screenSub").textContent = inp.screen ? "Jarvis can see the screen." : "No model can see the screen.";
 
   if (!capturingHotkey) {
     $("hotkeyBadge").textContent = s.interrupt_hotkey || "Escape";
@@ -1135,3 +1207,79 @@ setInterval(poll, 450);
 </body>
 </html>
 "#;
+
+#[cfg(test)]
+mod inputs_api_tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+
+    fn request(url: &str, method: &str, path: &str, body: &str) -> (u16, String) {
+        let addr = url.trim_start_matches("http://");
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(
+            s,
+            "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        let code = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        (code, out.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default())
+    }
+
+    #[test]
+    fn inputs_endpoint_toggles_flags_reports_truth_and_persists_to_the_given_config_only() {
+        let dir = std::env::temp_dir().join(format!("jarvis-ui-inputs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let cfg = JarvisConfig::default();
+        let inputs = crate::inputs::InputFlags::new(cfg.inputs.mic, cfg.inputs.screen);
+        let handles = Arc::new(UiHandles {
+            state: Arc::new(Mutex::new(UiState::from_config(&cfg))),
+            allow_control: Arc::new(AtomicBool::new(false)),
+            hotkey_spec: Arc::new(Mutex::new("Escape".into())),
+            inputs: inputs.clone(),
+            config_path: Some(cfg_path.clone()),
+            on_interrupt: Arc::new(|| {}),
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let url = spawn_ui_server(0, handles, stop.clone()).expect("ui server");
+
+        let (c, b) = request(&url, "GET", "/api/state", "");
+        assert_eq!(c, 200);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["inputs"], json!({"mic": true, "screen": true}));
+
+        let (c, _) = request(&url, "POST", "/api/inputs", r#"{"mic":false}"#);
+        assert_eq!(c, 200);
+        assert!(!inputs.mic_on() && inputs.screen_on(), "only the named input changes");
+
+        let (c, _) = request(&url, "POST", "/api/inputs", r#"{"screen":false,"mic":true}"#);
+        assert_eq!(c, 200);
+        assert!(inputs.mic_on() && !inputs.screen_on());
+
+        // The state endpoint reports the live flags, even when something else flipped them
+        // (a capture thread switching the mic off after a device error).
+        inputs.set(Some(false), None);
+        let (_, b) = request(&url, "GET", "/api/state", "");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["inputs"], json!({"mic": false, "screen": false}));
+
+        // Nothing to change is a client error, and must not alter anything.
+        let (c, _) = request(&url, "POST", "/api/inputs", "{}");
+        assert_eq!(c, 400);
+        let (c, _) = request(&url, "POST", "/api/inputs", r#"{"mic":"yes"}"#);
+        assert_eq!(c, 400);
+
+        // Saved to the config file we passed, and reloadable.
+        // The last persisted change was {screen:false, mic:true}; the direct flag flip above is
+        // deliberately not saved.
+        let saved = crate::config::load_config(Some(&cfg_path));
+        assert!(saved.inputs.mic && !saved.inputs.screen, "{saved:?}");
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

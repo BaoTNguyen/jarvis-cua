@@ -1,6 +1,8 @@
 //! Pure-Rust CLI entrypoint (`jarvis-live`) for duplex A/V, click-through HUD, and eval.
 
 mod audio_pcm;
+mod inputs;
+mod stream_conn;
 #[cfg(not(target_os = "linux"))]
 mod mic;
 mod config;
@@ -330,6 +332,7 @@ fn main() {
                 state: ui_state,
                 allow_control: allow_flag,
                 hotkey_spec: hk_spec,
+                inputs: inputs::InputFlags::new(cfg.inputs.mic, cfg.inputs.screen),
                 config_path: cfg_path,
                 on_interrupt: Arc::new(move || {
                     if let Ok(mut s) = ui_state_int.lock() {
@@ -393,9 +396,11 @@ fn main() {
                 background: false,
                 hud: false,
                 stdin_mode: false,
+                mic_on: cfg.inputs.mic,
+                screen_on: cfg.inputs.screen,
                 vad_rms: 120,
                 vad_silence_ms: 800,
-                stream_socket: format!("/tmp/jarvis-stream-{}.sock", std::process::id()),
+                stream_socket: stream_conn::default_address(std::process::id()),
                 smoke_seconds: 0.0,
                 task: String::new(),
                 endpoint: cfg.brain.target(),
@@ -435,6 +440,14 @@ fn main() {
                     }
                     "--hud" => d.hud = true,
                     "--stdin" => d.stdin_mode = true,
+                    "--mic" | "--screen" => {
+                        let on = !matches!(it.next().as_deref(), Some("off" | "false" | "0"));
+                        if a == "--mic" {
+                            d.mic_on = on;
+                        } else {
+                            d.screen_on = on;
+                        }
+                    }
                     "--omni" => d.omni_mode = true,
                     "--allow-control" => d.allow_control = true,
                     "--hotkey" => {

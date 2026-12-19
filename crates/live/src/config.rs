@@ -58,6 +58,21 @@ fn pick_target(url: &str, command: &str) -> String {
     if command.trim().is_empty() { url.trim().to_string() } else { command.trim().to_string() }
 }
 
+/// Which sensors are on. Mic and screen are the only inputs Jarvis has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputsConfig {
+    /// Hands-free voice (microphone + VAD + STT).
+    pub mic: bool,
+    /// Continuous screen capture, and every tool that reads the screen.
+    pub screen: bool,
+}
+
+impl Default for InputsConfig {
+    fn default() -> Self {
+        Self { mic: true, screen: true }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlsConfig {
     /// Any key or modifier+key combo (e.g. "Escape", "F12", "Pause", "Super+Escape", "Ctrl+Shift+Space").
@@ -90,6 +105,7 @@ pub struct JarvisConfig {
     /// OR point-based like UI-TARS-1.5-7B / UGround `/v1/chat/completions`).
     pub grounder: SlotConfig,
     pub controls: ControlsConfig,
+    pub inputs: InputsConfig,
 }
 
 impl Default for JarvisConfig {
@@ -107,6 +123,7 @@ impl Default for JarvisConfig {
             system1: SlotConfig::default(),
             grounder: SlotConfig::default(),
             controls: ControlsConfig::default(),
+            inputs: InputsConfig::default(),
         }
     }
 }
@@ -276,6 +293,8 @@ pub fn parse_toml(raw: &str) -> JarvisConfig {
             ("controls", "keep_log") => {
                 cfg.controls.keep_log = val.eq_ignore_ascii_case("true") || val == "1";
             }
+            ("inputs", "mic") => cfg.inputs.mic = val.eq_ignore_ascii_case("true") || val == "1",
+            ("inputs", "screen") => cfg.inputs.screen = val.eq_ignore_ascii_case("true") || val == "1",
             ("controls", "ui_port") => {
                 if let Ok(p) = val.parse::<u16>() {
                     cfg.controls.ui_port = p;
@@ -493,6 +512,7 @@ pub fn discover_running_config() -> (JarvisConfig, BrainDiscovery) {
         system1: SlotConfig::default(),
         grounder: SlotConfig::default(),
         controls: ControlsConfig::default(),
+        inputs: InputsConfig::default(),
     };
 
     // 1. Brain (Slot 1): probe common local OpenAI-compatible servers in priority order.
@@ -639,7 +659,16 @@ allow_control = {allow_control}
 keep_log = {keep_log}
 # Local port for the compact Control Panel & Live Log UI.
 ui_port = {ui_port}
+
+[inputs]
+# The only two sensors Jarvis has. Both are toggleable live in the Control Panel / native UI.
+# mic: hands-free voice (microphone capture + voice detection + STT). false = the mic is closed.
+mic = {inputs_mic}
+# screen: continuous frames and every tool that reads the screen. false = no model sees the screen.
+screen = {inputs_screen}
 "#,
+        inputs_mic = cfg.inputs.mic,
+        inputs_screen = cfg.inputs.screen,
         brain_url = cfg.brain.url,
         brain_model = cfg.brain.model,
         brain_key = cfg.brain.api_key_env,
@@ -939,6 +968,23 @@ pub fn print_mcp_setup_json(cfg: &JarvisConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inputs_default_on_parse_and_round_trip() {
+        assert!(JarvisConfig::default().inputs.mic && JarvisConfig::default().inputs.screen);
+        let mut c = parse_toml("[inputs]
+mic = false
+screen = true
+");
+        assert!(!c.inputs.mic && c.inputs.screen);
+        c.inputs.screen = false;
+        let back = parse_toml(&render_toml(&c));
+        assert_eq!(back.inputs, c.inputs);
+        // Old config files without [inputs] keep both sensors on.
+        assert!(parse_toml("[brain]
+mode = \"standard\"
+").inputs.mic);
+    }
 
     #[test]
     fn parses_omni_and_grounder_slots_from_toml() {

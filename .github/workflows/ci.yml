@@ -18,7 +18,11 @@ jobs:
       - name: Linux system libraries (egui / X11 / audio)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libgl1-mesa-dev libasound2-dev libssl-dev pkg-config
+      # The MCP binary must exist before tests so the screen-gate test runs against the real server.
+      - run: cargo build -p jarvis-mcp
       - run: cargo test --workspace
+        env:
+          JARVIS_REQUIRE_MCP: "1"
       - run: cargo build -p jarvis-live -p jarvis-mcp --release
       - run: python scripts/e2e.py --skip-tests
       # The self-improvement loop shells out to a POSIX fixer script, so it is Linux/macOS only.

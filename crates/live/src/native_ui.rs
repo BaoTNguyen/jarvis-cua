@@ -154,7 +154,6 @@ struct JarvisNativeApp {
     hotkey_draft: (bool, bool, bool, Vec<egui::Key>),
     // In-app session launcher controls (no CLI flags needed!)
     launch_mode: LaunchMode,
-    use_mic: bool,
     enable_hud: bool,
     command_draft: String,
     session: Option<ManagedSession>,
@@ -179,7 +178,6 @@ impl JarvisNativeApp {
             capturing_hotkey: false,
             hotkey_draft: (false, false, false, Vec::new()),
             launch_mode: LaunchMode::LiveDesktop,
-            use_mic: true,
             enable_hud: true,
             command_draft: String::new(),
             session: None,
@@ -225,8 +223,9 @@ impl JarvisNativeApp {
                 cmd.arg("--background");
             }
         }
-        if !self.use_mic {
-            cmd.arg("--stdin");
+        // Both inputs start in their saved state and can be toggled live afterwards.
+        for (flag, on) in [("--mic", self.handles.inputs.mic_on()), ("--screen", self.handles.inputs.screen_on())] {
+            cmd.args([flag, if on { "on" } else { "off" }]);
         }
         if self.enable_hud && self.launch_mode != LaunchMode::BackgroundXephyr {
             cmd.arg("--hud");
@@ -249,6 +248,7 @@ impl JarvisNativeApp {
                 let stdin = child.stdin.take();
                 if let Some(stderr) = child.stderr.take() {
                     let st_arc = self.handles.state.clone();
+                    let inputs_log = self.handles.inputs.clone();
                     std::thread::Builder::new()
                         .name("jarvis-ui-session-log".into())
                         .spawn(move || {
@@ -279,6 +279,12 @@ impl JarvisNativeApp {
                                         s.push_log("STOP", rest.trim());
                                         s.current_task.clear();
                                         s.status = "LISTENING".into();
+                                    } else if let Some(rest) = trimmed.strip_prefix("[duplex/inputs]") {
+                                        // The session reports its real input state (e.g. it switched the
+                                        // mic off itself when the device disappeared).
+                                        let on = |k: &str| rest.split_whitespace().find_map(|t| t.strip_prefix(k)).map(|v| v == "true");
+                                        inputs_log.set(on("mic="), on("screen="));
+                                        s.push_log("SYS", trimmed);
                                     } else if trimmed.starts_with("[duplex/audio] env_benchmark:") {
                                         s.audio_status = trimmed
                                             .trim_start_matches("[duplex/audio] env_benchmark:")
@@ -305,7 +311,7 @@ impl JarvisNativeApp {
                     } else {
                         "LOCKED".into()
                     };
-                    s.audio_status = if self.use_mic {
+                    s.audio_status = if self.handles.inputs.mic_on() {
                         "Calibrating mic...".into()
                     } else {
                         "Typed / Stdin mode".into()
@@ -315,7 +321,7 @@ impl JarvisNativeApp {
                         format!(
                             "Started {} session ({}, HUD={})",
                             self.launch_mode.label(),
-                            if self.use_mic { "Mic" } else { "Typed" },
+                            if self.handles.inputs.mic_on() { "Mic" } else { "Typed" },
                             if self.enable_hud { "on" } else { "off" }
                         ),
                     );
@@ -450,7 +456,32 @@ impl JarvisNativeApp {
         if let Ok(st) = self.handles.state.lock() {
             cfg.controls.keep_log = st.keep_log;
         }
+        cfg.inputs.mic = self.handles.inputs.mic_on();
+        cfg.inputs.screen = self.handles.inputs.screen_on();
         let _ = save_config(&cfg, self.handles.config_path.as_deref());
+    }
+
+    /// Flips the mic and/or screen input: updates the shared switches, saves them, and tells a
+    /// running session over its stdin so the change applies immediately (no restart).
+    fn set_inputs(&mut self, mic: Option<bool>, screen: Option<bool>) {
+        self.handles.inputs.set(mic, screen);
+        if let Ok(mut st) = self.handles.state.lock() {
+            let f = |b: bool| if b { "ON" } else { "OFF" };
+            if let Some(m) = mic {
+                st.push_log("SYS", format!("Hands-free voice {}", f(m)));
+                st.audio_status = if m { "Listening (hands-free)".into() } else { "Mic off".into() };
+            }
+            if let Some(v) = screen {
+                st.push_log("SYS", format!("Screen input {}", f(v)));
+            }
+        }
+        self.persist_controls();
+        if let Some(ref mut sess) = self.session
+            && let Some(ref mut stdin) = sess.stdin
+        {
+            let _ = writeln!(stdin, "{}", crate::inputs::control_line(mic, screen));
+            let _ = stdin.flush();
+        }
     }
 
     /// Shortcut-recorder semantics: hold any combination, it's saved when everything is released.
@@ -698,7 +729,6 @@ impl JarvisNativeApp {
                             }
                         }
                         ui.add_space(8.0);
-                        ui.checkbox(&mut self.use_mic, "Mic Voice");
                         ui.checkbox(&mut self.enable_hud, "HUD");
                     });
                 });
@@ -829,6 +859,41 @@ impl JarvisNativeApp {
                             .color(TEXT_MUTED),
                     );
                 });
+            });
+
+            ui.add_space(10.0);
+
+            // Inputs: the only two sensors Jarvis has, switchable while a session runs.
+            card_frame().show(ui, |ui| {
+                ui.label(RichText::new("INPUTS").size(10.5).strong().color(TEXT_MUTED));
+                ui.add_space(6.0);
+                let (mic_now, screen_now) = (self.handles.inputs.mic_on(), self.handles.inputs.screen_on());
+                let mut want: (Option<bool>, Option<bool>) = (None, None);
+                for (title, sub_on, sub_off, now, is_mic) in [
+                    ("Hands-free voice", "Listening on the microphone. Just speak.", "Microphone is closed. Type commands instead.", mic_now, true),
+                    ("Screen", "Jarvis can see the screen.", "No model can see the screen.", screen_now, false),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(format!("{title}: {}", if now { "on" } else { "off" })).size(13.0).strong().color(TEXT_MAIN));
+                            ui.label(RichText::new(if now { sub_on } else { sub_off }).size(11.0).color(TEXT_MUTED));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            let mut v = now;
+                            if toggle_switch(ui, &mut v).changed() {
+                                if is_mic {
+                                    want.0 = Some(v);
+                                } else {
+                                    want.1 = Some(v);
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+                if want.0.is_some() || want.1.is_some() {
+                    self.set_inputs(want.0, want.1);
+                }
             });
 
             ui.add_space(10.0);
