@@ -1422,11 +1422,19 @@ fn main() {
     };
 
     if let Some(sock) = stream_socket {
-        if let Err(err) = stream::start_stream_socket(sock.clone(), !live && !background, state.kill.clone()) {
-            eprintln!("[jarvis-mcp] stream socket failed: {err}");
-            std::process::exit(2);
+        match stream::start_stream_socket(sock.clone(), !live && !background, state.kill.clone()) {
+            Ok(()) => eprintln!("[jarvis-mcp] live change-gated stream socket listening at {sock}"),
+            // Unix: the socket is expected to work, so a failure is a real error.
+            #[cfg(unix)]
+            Err(err) => {
+                eprintln!("[jarvis-mcp] stream socket failed: {err}");
+                std::process::exit(2);
+            }
+            // Elsewhere there is no socket transport yet: run without streamed frames / barge-in
+            // (tools like desktop_look still work) instead of refusing to start.
+            #[cfg(not(unix))]
+            Err(err) => eprintln!("[jarvis-mcp] stream socket disabled: {err}"),
         }
-        eprintln!("[jarvis-mcp] live change-gated stream socket listening at {sock}");
     }
 
     let t0 = Instant::now();

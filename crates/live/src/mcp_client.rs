@@ -8,16 +8,18 @@ use std::sync::Mutex;
 use serde_json::{Value, json};
 
 pub fn find_mcp_binary() -> Result<PathBuf, String> {
+    // `.exe` on Windows, empty elsewhere.
+    let name = format!("jarvis-mcp{}", std::env::consts::EXE_SUFFIX);
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let sibling = dir.join("jarvis-mcp");
+        let sibling = dir.join(&name);
         if sibling.exists() {
             return Ok(sibling);
         }
     }
-    for rel in ["target/release/jarvis-mcp", "target/debug/jarvis-mcp"] {
-        let p = PathBuf::from(rel);
+    for rel in ["target/release", "target/debug"] {
+        let p = PathBuf::from(rel).join(&name);
         if p.exists() {
             return Ok(p);
         }
