@@ -2,7 +2,7 @@
 //! Linux keeps its exact `/proc` implementation in `linux.rs` / `lease.rs`.
 
 use jarvis_core::privacy::ProcessProbe;
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 
 /// `ProcessProbe` backed by `sysinfo`. `start_time` is epoch seconds, stable for the life of a PID.
 pub struct SysinfoProbe;
@@ -49,6 +49,11 @@ pub struct LiveIdentity {
 pub fn live_identity(pid: u32) -> Option<LiveIdentity> {
     let (sys, p) = refresh_one(pid)?;
     let proc_ = sys.process(p)?;
+    // A killed-but-unreaped child is a zombie: it still has a /proc entry but is not running.
+    // (Matches the Linux `/proc` path, which already treats state Z as gone.)
+    if matches!(proc_.status(), ProcessStatus::Zombie) {
+        return None;
+    }
     let name = proc_.name().to_string_lossy().into_owned();
     let cmd = proc_
         .cmd()
