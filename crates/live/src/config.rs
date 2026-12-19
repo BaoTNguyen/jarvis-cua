@@ -606,7 +606,8 @@ pub fn render_toml(cfg: &JarvisConfig) -> String {
 #   local/custom endpoint: url (+ model)
 #   cloud API:             url + model + api_key_env (the NAME of the env var holding your key)
 #   seat or any program:   command, e.g. your agent CLI. It gets the prompt on stdin ({{image}} is the
-#                          screenshot path; {{wav}} the audio for [stt]) and prints the reply.
+#                          screenshot path, {{image_dir}} a private folder holding only that file;
+#                          {{wav}} the audio for [stt]) and prints the reply.
 # LLM slots (brain, system1, grounder) speak OpenAI-compatible /v1/chat/completions, which local
 # servers and the major cloud APIs all serve.
 #

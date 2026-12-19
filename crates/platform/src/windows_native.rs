@@ -271,6 +271,61 @@ impl Capture for WinCapture {
     }
 }
 
+// ───────────────────────── window-switch takeover guard ─────────────────────────
+
+/// True while (and shortly after) this process injects input, so its own Alt+Tab / Win presses
+/// are never mistaken for the user switching windows.
+static AGENT_ACTIVE_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Set by the monitor when the *user* pressed Alt+Tab or the Windows key; consumed by the next post.
+static USER_SWITCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SWITCH_MONITOR: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Pure: does this key state look like the user switching windows? Alt+Tab (Tab pressed while Alt
+/// is held) or the Windows key (Start menu, Win+Tab, Win+number all move focus).
+pub fn is_switch_gesture(alt_down: bool, tab_pressed: bool, win_pressed: bool) -> bool {
+    (alt_down && tab_pressed) || win_pressed
+}
+
+/// Marks that the agent is injecting input now and for a short grace period afterwards (key state
+/// reads lag the injected events slightly).
+fn agent_is_sending() {
+    AGENT_ACTIVE_UNTIL_MS.store(now_ms() + 250, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Records a user window switch unless the agent itself was just sending input.
+fn note_switch_gesture(at_ms: u64) {
+    if at_ms >= AGENT_ACTIVE_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed) {
+        USER_SWITCHED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Consumes a pending user window switch (reported once, so control is handed back once).
+fn take_user_switch() -> bool {
+    USER_SWITCHED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Starts (once per process) a 100 Hz poll of Alt+Tab / Windows-key presses.
+fn ensure_switch_monitor() {
+    SWITCH_MONITOR.get_or_init(|| {
+        thread::spawn(|| {
+            let (mut tab_prev, mut lwin_prev, mut rwin_prev) = (false, false, false);
+            loop {
+                thread::sleep(Duration::from_millis(10));
+                let (tab, lwin, rwin, alt) = (key_down(0x09), key_down(0x5B), key_down(0x5C), key_down(VK_MENU.0));
+                let gesture = is_switch_gesture(alt, tab && !tab_prev, (lwin && !lwin_prev) || (rwin && !rwin_prev));
+                (tab_prev, lwin_prev, rwin_prev) = (tab, lwin, rwin);
+                if gesture {
+                    note_switch_gesture(now_ms());
+                }
+            }
+        });
+    });
+}
+
 // ──────────────────────────────── Input ────────────────────────────────
 
 const TAKEOVER_PX: i32 = 12;
@@ -400,10 +455,15 @@ impl WinInput {
     pub fn connect() -> Result<Self, String> {
         enable_dpi_awareness();
         cursor_pos().ok_or("cannot read cursor position (no interactive desktop?)")?;
+        ensure_switch_monitor();
         Ok(Self { last_agent_pointer: None })
     }
 
     fn check_user_takeover(&mut self) -> Result<(), String> {
+        if take_user_switch() {
+            self.last_agent_pointer = None;
+            return Err("USER_TAKEOVER: you switched windows (Alt+Tab / Windows key); handing control back so keystrokes do not land in the wrong window".into());
+        }
         let Some((lx, ly, at)) = self.last_agent_pointer else {
             return Ok(());
         };
@@ -582,8 +642,12 @@ impl Input for WinInput {
                 "WinInput only posts in Drive mode (got {mode:?}); isolated Background desktops are not implemented on Windows yet"
             ));
         }
+        // A window switch since the last command must stop the run before anything is sent.
+        self.check_user_takeover()?;
+        agent_is_sending();
         for ev in events {
             self.check_user_takeover()?;
+            agent_is_sending();
             match ev {
                 PlannedEvent::Move { x, y } => self.move_pointer(*x, *y)?,
                 PlannedEvent::Click { x, y, button, count } => {
@@ -744,6 +808,38 @@ mod tests {
         assert!(!ki.dwFlags.contains(KEYEVENTF_KEYUP));
         let up = key_event(VK_DOWN.0, true, false);
         assert!(unsafe { up.Anonymous.ki }.dwFlags.contains(KEYEVENTF_KEYUP));
+    }
+
+    #[test]
+    fn switch_gesture_truth_table() {
+        assert!(is_switch_gesture(true, true, false), "Alt+Tab");
+        assert!(is_switch_gesture(false, false, true), "Windows key");
+        assert!(is_switch_gesture(true, false, true), "Alt held + Windows key");
+        assert!(!is_switch_gesture(false, true, false), "Tab alone (browser tab switch, field focus) is not a window switch");
+        assert!(!is_switch_gesture(true, false, false), "Alt alone is not");
+        assert!(!is_switch_gesture(false, false, false));
+    }
+
+    /// One test owns the process-global guard state (the flags are statics).
+    #[test]
+    fn a_user_window_switch_stops_the_next_command_once_but_the_agents_own_switch_does_not() {
+        use std::sync::atomic::Ordering;
+        USER_SWITCHED.store(false, Ordering::Relaxed);
+        AGENT_ACTIVE_UNTIL_MS.store(0, Ordering::Relaxed);
+
+        // The agent pressing Alt+Tab itself (inside a post) is ignored.
+        agent_is_sending();
+        note_switch_gesture(now_ms());
+        assert!(!take_user_switch(), "agent-originated gesture must not count");
+
+        // After the grace period, the same gesture is the user's.
+        AGENT_ACTIVE_UNTIL_MS.store(0, Ordering::Relaxed);
+        note_switch_gesture(now_ms());
+        let mut input = WinInput { last_agent_pointer: None };
+        let err = input.post(&[], Mode::Drive, None).expect_err("must hand control back");
+        assert!(err.starts_with("USER_TAKEOVER:") && err.contains("switched windows"), "{err}");
+        // Reported once: the next command goes through (empty batch: nothing is sent).
+        assert!(input.post(&[], Mode::Drive, None).is_ok());
     }
 
     #[test]

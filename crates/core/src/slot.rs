@@ -4,7 +4,8 @@
 //! - a cloud API: `url` + an API key (sent as a bearer token)
 //! - a seat or any program: a `command` (the user's own agent CLI, or a script)
 //!
-//! A slot target that isn't `http(s)://` is a command. It gets the prompt on stdin, `{image}` /
+//! A slot target that isn't `http(s)://` is a command. It gets the prompt on stdin, `{image}` (the
+//! screenshot file), `{image_dir}` (a private folder holding only that file) /
 //! `{wav}` are replaced with quoted file paths, and its stdout is the reply.
 
 use std::io::{Read, Write};
@@ -233,20 +234,29 @@ pub fn chat_json(
         return Err("slot not configured".into());
     }
     if !is_url(target) {
-        let img = image_jpeg.map(|b| {
+        // Each call gets its own private folder holding only this screenshot. `{image}` is the file;
+        // `{image_dir}` is the folder, for CLIs that grant file access per directory (Claude Code's
+        // `--add-dir` takes a directory, and must not be handed a shared temp folder).
+        let img_dir = image_jpeg.map(|b| {
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-            let p = std::env::temp_dir().join(format!("jarvis-slot-{}-{nanos}.jpg", std::process::id()));
-            let _ = std::fs::write(&p, b);
-            p
+            let dir = std::env::temp_dir().join(format!("jarvis-slot-{}-{nanos}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join("screen.jpg"), b);
+            dir
         });
+        let img = img_dir.as_ref().map(|d| d.join("screen.jpg"));
         let mut prompt = format!("{system}\n\n{user}");
         if let Some(p) = &img {
             prompt.push_str(&format!("\n\nScreenshot (JPEG file): {}", p.display()));
         }
-        let subs: Vec<(&str, &Path)> = img.as_deref().map(|p| ("image", p)).into_iter().collect();
+        let mut subs: Vec<(&str, &Path)> = Vec::new();
+        if let (Some(f), Some(d)) = (img.as_deref(), img_dir.as_deref()) {
+            subs.push(("image", f));
+            subs.push(("image_dir", d));
+        }
         let res = run_command(target, &subs, &prompt, Duration::from_secs(timeout_secs), cancel);
-        if let Some(p) = img {
-            let _ = std::fs::remove_file(p);
+        if let Some(d) = img_dir {
+            let _ = std::fs::remove_dir_all(d);
         }
         return extract_json(&res?);
     }
@@ -347,6 +357,37 @@ mod tests {
         let t0 = Instant::now();
         let stop = || t0.elapsed() > Duration::from_millis(100);
         assert!(run_command("sleep 5", &[], "", Duration::from_secs(10), Some(&stop)).unwrap_err().contains("PREEMPTED"));
+    }
+
+    #[test]
+    fn image_dir_is_a_private_folder_holding_only_the_screenshot_and_is_cleaned_up() {
+        // The command prints what is inside {image_dir} and whether {image} is inside it.
+        #[cfg(windows)]
+        let cmd = "dir /b {image_dir} & if exist {image} echo FILE-OK";
+        #[cfg(not(windows))]
+        let cmd = "ls -1 {image_dir}; test -s {image} && echo FILE-OK";
+        let jpeg = [0xFFu8, 0xD8, 1, 2, 3, 0xFF, 0xD9];
+        let v = chat_json_raw_for_test(cmd, &jpeg);
+        let listing = v.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>();
+        assert_eq!(listing, ["screen.jpg", "FILE-OK"], "folder must hold exactly the screenshot: {v:?}");
+        let leftovers = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&format!("jarvis-slot-{}-", std::process::id())))
+            .count();
+        assert_eq!(leftovers, 0, "per-call image folders must be removed afterwards");
+    }
+
+    /// Runs `cmd` through the same substitution path `chat_json` uses and returns its stdout.
+    fn chat_json_raw_for_test(cmd: &str, jpeg: &[u8]) -> String {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("jarvis-slot-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("screen.jpg");
+        std::fs::write(&f, jpeg).unwrap();
+        let out = run_command(cmd, &[("image", &f), ("image_dir", &dir)], "", Duration::from_secs(10), None).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        out
     }
 
     #[test]

@@ -370,7 +370,7 @@ fn scan_seats() -> Vec<Candidate> {
                 url: String::new(),
                 model: String::new(),
                 api_key_env: String::new(),
-                command: "claude -p --model sonnet --allowedTools Read --add-dir {image}".into(),
+                command: "claude -p --model sonnet --allowedTools Read --add-dir {image_dir}".into(),
             },
             vision: Cap::Yes,
             audio: Cap::No,
