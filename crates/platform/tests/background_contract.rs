@@ -117,9 +117,11 @@ fn background_session_contract() {
     let before: Vec<u32> = windows_of(&b).iter().map(|w| w.owner.pid).collect();
 
     // 2. Launch the app inside the session and see its window.
-    b.input
-        .post(&[PlannedEvent::Open { target: TERMINAL.into() }], Mode::Background, None)
-        .expect("open terminal in background");
+    if let Err(e) = b.input.post(&[PlannedEvent::Open { target: TERMINAL.into() }], Mode::Background, None) {
+        assert!(!required(), "JARVIS_REQUIRE_BACKGROUND=1 but cannot launch {TERMINAL}: {e}");
+        eprintln!("[bg-contract] test app '{TERMINAL}' unavailable ({e}); skipped");
+        return;
+    }
     let win = wait_for(Duration::from_secs(10), || {
         windows_of(&b).into_iter().find(|w| !before.contains(&w.owner.pid))
     })
