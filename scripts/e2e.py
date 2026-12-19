@@ -4,6 +4,8 @@
   python scripts/e2e.py                 unit tests + dry-run MCP smoke test (safe everywhere)
   python scripts/e2e.py --live          also drive the LIVE backend: real screenshot + window list +
                                         harmless pointer move (never clicks or types)
+  python scripts/e2e.py --background    isolated background session: start it, launch an app inside it,
+                                        see its window + a real frame, stop it, confirm cleanup
   python scripts/e2e.py --live --open-app notepad
                                         also launch an app, prove it appears in the window list, and
                                         close the process this script launched
@@ -122,11 +124,41 @@ def close_new(name, before):
         print(f"[E2E] closed '{name}' pid {pid}")
 
 
+def smoke_background():
+    """Isolated session through the MCP tools. Windows: private desktop (app: winver).
+    Linux: Xvfb (needs xvfb + xterm). Never touches the real display."""
+    app = "winver" if os.name == "nt" else "xterm"
+    m = Mcp([])
+    try:
+        m.call("initialize")
+        note = m.tool("desktop_background", action="start")[0]["text"]
+        assert "not yet wired" not in note, f"no background backend on this OS: {note}"
+        print(f"[E2E] background started: {note}")
+        out = m.tool("desktop_act", commands=[f'open "{app}"', "wait 2500"])[0]["text"]
+        assert "DRY-RUN" not in out and "error" not in out.lower(), out
+        ctx = m.tool("desktop_context")[0]["text"]
+        title = "about windows" if os.name == "nt" else app
+        assert title in ctx.lower(), f"launched '{app}' not visible in the background session:\n{ctx}"
+        import base64
+        jpeg = base64.b64decode(m.tool("desktop_look")[1]["data"])
+        assert jpeg[:2] == bytes([0xFF, 0xD8]) and len(jpeg) > 3000, f"bad background frame ({len(jpeg)} B)"
+        print(f"[E2E] background desktop_context + desktop_look ok ({len(jpeg)//1024} KB frame)")
+        m.tool("desktop_background", action="stop")
+        # stop must tear everything down: the app we launched may not outlive the session.
+        time.sleep(1.5)
+        assert not pids_of(app), f"'{app}' survived background session teardown: {pids_of(app)}"
+        print("[E2E] background teardown ok (no leftover app processes)")
+    finally:
+        m.close()
+    print("[E2E] background MCP test passed")
+
+
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser()
     ap.add_argument("--live", action="store_true")
+    ap.add_argument("--background", action="store_true", help="also test an isolated background session")
     ap.add_argument("--open-app", metavar="NAME")
     ap.add_argument("--skip-tests", action="store_true")
     a = ap.parse_args()
@@ -136,6 +168,8 @@ def main():
         run(["cargo", "test", "--workspace"])
     run(["cargo", "build", "-p", "jarvis-mcp"])
     smoke_dry_run()
+    if a.background:
+        smoke_background()
     if a.live:
         smoke_live(a.open_app)
     elif a.open_app:

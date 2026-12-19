@@ -17,6 +17,8 @@ pub mod pointer;
 pub mod process;
 pub mod windows;
 #[cfg(windows)]
+pub mod windows_bg;
+#[cfg(windows)]
 pub mod windows_native;
 
 use std::sync::{Arc, Mutex};

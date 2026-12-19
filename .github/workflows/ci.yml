@@ -42,6 +42,11 @@ jobs:
           JARVIS_REQUIRE_LIVE: "1"
           JARVIS_LIVE_INPUT: "1"
       - run: python scripts/e2e.py --skip-tests --live
+      # Private-desktop background session: launch winver, capture it, drive it, tear it down.
+      - run: cargo test -p jarvis-platform --test background_contract -- --nocapture
+        env:
+          JARVIS_REQUIRE_BACKGROUND: "1"
+      - run: python scripts/e2e.py --skip-tests --background
 
   live-linux:
     runs-on: ubuntu-latest
@@ -50,8 +55,14 @@ jobs:
       - uses: actions/checkout@v4
       # rustup on the runner picks up rust-toolchain.toml (pinned channel + clippy)
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y xvfb libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libgl1-mesa-dev libasound2-dev libssl-dev pkg-config
+      - run: sudo apt-get update && sudo apt-get install -y xvfb xterm x11-apps libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libgl1-mesa-dev libasound2-dev libssl-dev pkg-config
       - run: xvfb-run -a cargo test -p jarvis-platform --test conformance -- --nocapture
         env:
           JARVIS_REQUIRE_LIVE: "1"
           JARVIS_LIVE_INPUT: "1"
+      # Background session = a SECOND Xvfb (:100+) next to the "real" one that xvfb-run provides;
+      # the contract asserts the real display's pointer never moves and teardown leaves nothing.
+      - run: xvfb-run -a cargo test -p jarvis-platform --test background_contract -- --nocapture
+        env:
+          JARVIS_REQUIRE_BACKGROUND: "1"
+      - run: xvfb-run -a python3 scripts/e2e.py --skip-tests --background
