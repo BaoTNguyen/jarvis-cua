@@ -8,7 +8,7 @@
 //! `{wav}` are replaced with quoted file paths, and its stdout is the reply.
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -51,6 +51,53 @@ pub fn quote_path(p: &Path) -> String {
     }
 }
 
+/// Where command-slot diagnostics go: `$JARVIS_DIAG_LOG`, else `~/.jarvis-cua/slot-diag.log`.
+pub fn diag_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("JARVIS_DIAG_LOG")
+        && !p.trim().is_empty()
+    {
+        return Some(PathBuf::from(p));
+    }
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).ok()?;
+    Some(PathBuf::from(home).join(".jarvis-cua").join("slot-diag.log"))
+}
+
+/// Appends one line to the diagnostics log (best effort; never affects the call). The file is
+/// rotated at 1 MB. Lines hold short heads of stderr/stdout, never the prompt or stdin.
+pub fn diag_log(line: &str) {
+    let Some(path) = diag_path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1_000_000) {
+        let _ = std::fs::rename(&path, path.with_extension("log.old"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let _ = writeln!(f, "{ms} {line}");
+    }
+}
+
+/// True when a model reply claims it could not see the screenshot it was given.
+pub fn reply_claims_blind(reply: &str) -> bool {
+    let l = reply.to_lowercase();
+    ["not visible to me", "isn't visible", "is not visible", "can't make out", "cannot make out", "no screenshot", "cannot see the screenshot", "can't see the screenshot", "cannot see", "can't see"]
+        .iter()
+        .any(|p| l.contains(p))
+}
+
+fn diag_run(cmd: &str, files: &str, t0: Instant, outcome: &str, stderr: &str, stdout: &str) {
+    let flat = |t: &str, n: usize| t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(n).collect::<String>();
+    let blind = if reply_claims_blind(stdout) { " BLIND" } else { "" };
+    diag_log(&format!(
+        "{outcome}{blind} {}ms cmd=`{}` {files} stderr=`{}` stdout=`{}`",
+        t0.elapsed().as_millis(),
+        flat(cmd, 90),
+        flat(stderr, 240),
+        flat(stdout, 140)
+    ));
+}
+
 /// Runs a slot command with `{name}` placeholders replaced by quoted paths and `stdin` piped in.
 /// `cancel` is polled while it runs; returning true kills the command (barge-in).
 pub fn run_command(cmd: &str, subs: &[(&str, &Path)], stdin: &str, timeout: Duration, cancel: Option<&dyn Fn() -> bool>) -> Result<String, String> {
@@ -58,6 +105,14 @@ pub fn run_command(cmd: &str, subs: &[(&str, &Path)], stdin: &str, timeout: Dura
     for (k, p) in subs {
         line = line.replace(&format!("{{{k}}}"), &quote_path(p));
     }
+    let t0 = Instant::now();
+    // File placeholders (the screenshot, the audio clip) with their size at launch: an empty or
+    // missing file explains a "blind" model better than anything the model says.
+    let files = subs
+        .iter()
+        .map(|(k, p)| format!("{k}={} ({} B)", p.display(), std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)))
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut child = shell(&line)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -91,11 +146,13 @@ pub fn run_command(cmd: &str, subs: &[(&str, &Path)], stdin: &str, timeout: Dura
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
+            diag_run(cmd, &files, t0, "TIMEOUT", "", "");
             return Err(format!("command timed out after {}s", timeout.as_secs()));
         }
         if cancel.is_some_and(|c| c()) {
             let _ = child.kill();
             let _ = child.wait();
+            diag_run(cmd, &files, t0, "PREEMPTED", "", "");
             return Err("PREEMPTED: generation changed mid-inference".into());
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -103,6 +160,7 @@ pub fn run_command(cmd: &str, subs: &[(&str, &Path)], stdin: &str, timeout: Dura
     let _ = writer.join();
     let out = out_t.join().unwrap_or_default();
     let err = err_t.join().unwrap_or_default();
+    diag_run(cmd, &files, t0, &format!("exit={}", status.code().map_or("signal".to_string(), |c| c.to_string())), &err, &out);
     if !status.success() {
         // CLIs disagree on where errors go, so show both streams.
         let tail = |t: &str| t.trim().chars().take(300).collect::<String>();
@@ -306,6 +364,31 @@ mod tests {
         let out = run_command(cmd, &[("wav", &f)], "", Duration::from_secs(10), None).unwrap();
         assert_eq!(out, "payload");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_calls_are_logged_with_stderr_files_and_blind_tags() {
+        let log = std::env::temp_dir().join(format!("jarvis-diag-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        // SAFETY: only this test sets the variable (other tests merely append to the same file).
+        unsafe { std::env::set_var("JARVIS_DIAG_LOG", &log) };
+        let img = std::env::temp_dir().join(format!("jarvis-diag-img-{}.jpg", std::process::id()));
+        std::fs::write(&img, vec![7u8; 1234]).unwrap();
+        #[cfg(windows)]
+        let cmd = "echo warn-on-stderr 1>&2 & echo No screenshot is visible to me";
+        #[cfg(not(windows))]
+        let cmd = "echo warn-on-stderr 1>&2; echo No screenshot is visible to me";
+        let out = run_command(cmd, &[("image", &img)], "secret-prompt", Duration::from_secs(10), None).unwrap();
+        assert!(out.contains("No screenshot"));
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("exit=0"), "{text}");
+        assert!(text.contains("BLIND"), "a blind claim must be tagged: {text}");
+        assert!(text.contains("warn-on-stderr"), "stderr is kept even on success: {text}");
+        assert!(text.contains("(1234 B)"), "the file size at launch is recorded: {text}");
+        assert!(!text.contains("secret-prompt"), "the prompt must never be logged: {text}");
+        assert!(reply_claims_blind("I can't make out the screenshot") && !reply_claims_blind("Brave shows 2048"));
+        let _ = std::fs::remove_file(&log);
+        let _ = std::fs::remove_file(&img);
     }
 
     #[test]
