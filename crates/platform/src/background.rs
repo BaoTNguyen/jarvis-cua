@@ -22,6 +22,10 @@ pub struct BackgroundSession {
     pub note: String,
     pub lease: Option<ProcessLease>,
     child: Option<Child>,
+    /// Windows: the private desktop; dropping it kills everything on it.
+    #[cfg(windows)]
+    #[allow(dead_code)] // held for its Drop (kills apps, removes the desktop)
+    desktop: Option<crate::windows_bg::DesktopSession>,
 }
 
 impl Drop for BackgroundSession {
@@ -83,7 +87,31 @@ pub fn start_background_session() -> Result<(Backends, BackgroundSession), Strin
         start_linux_virtual_display(session_id)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let (cap, inp, desk) = crate::windows_bg::start(&session_id)?;
+        let name = desk.name().to_string();
+        let backends = Backends {
+            os_summary: format!("Windows Background (private desktop {name}: PrintWindow + window messages)"),
+            capture: Box::new(cap),
+            ax: Box::new(fakes::FakeAx),
+            input: Box::new(inp),
+            probe: Box::new(crate::process::SysinfoProbe),
+            ref_driver: None,
+        };
+        let session = BackgroundSession {
+            tier: BackgroundTier::VirtualDisplay,
+            note: format!("Isolated Windows background desktop active ({name}); your real cursor and focus are never touched"),
+            display: Some(name),
+            session_id,
+            lease: None,
+            child: None,
+            desktop: Some(desk),
+        };
+        Ok((backends, session))
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let info = crate::detect_platform();
         let backends = fakes::backends(format!("{} (background stub)", info.os));

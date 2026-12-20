@@ -4,11 +4,12 @@
 //! - a cloud API: `url` + an API key (sent as a bearer token)
 //! - a seat or any program: a `command` (the user's own agent CLI, or a script)
 //!
-//! A slot target that isn't `http(s)://` is a command. It gets the prompt on stdin, `{image}` /
+//! A slot target that isn't `http(s)://` is a command. It gets the prompt on stdin, `{image}` (the
+//! screenshot file), `{image_dir}` (a private folder holding only that file) /
 //! `{wav}` are replaced with quoted file paths, and its stdout is the reply.
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -22,8 +23,11 @@ pub fn is_url(target: &str) -> bool {
 fn shell(line: &str) -> Command {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        // `Command::args` escapes quotes as `\"`, which cmd.exe does not understand; pass the
+        // line verbatim. `/S` makes cmd strip exactly the outer pair of quotes we add.
         let mut c = Command::new("cmd");
-        c.args(["/C", line]);
+        c.raw_arg(format!("/S /C \"{line}\""));
         c
     }
     #[cfg(not(windows))]
@@ -34,13 +38,82 @@ fn shell(line: &str) -> Command {
     }
 }
 
+/// Quotes a file path for the platform shell: `cmd.exe` only understands double quotes (and
+/// Windows paths cannot contain `"`); POSIX `sh` uses single quotes with `'` escaped.
+pub fn quote_path(p: &Path) -> String {
+    let s = p.display().to_string();
+    #[cfg(windows)]
+    {
+        format!("\"{s}\"")
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// Where command-slot diagnostics go: `$JARVIS_DIAG_LOG`, else `~/.jarvis-cua/slot-diag.log`.
+pub fn diag_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("JARVIS_DIAG_LOG")
+        && !p.trim().is_empty()
+    {
+        return Some(PathBuf::from(p));
+    }
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).ok()?;
+    Some(PathBuf::from(home).join(".jarvis-cua").join("slot-diag.log"))
+}
+
+/// Appends one line to the diagnostics log (best effort; never affects the call). The file is
+/// rotated at 1 MB. Lines hold short heads of stderr/stdout, never the prompt or stdin.
+pub fn diag_log(line: &str) {
+    let Some(path) = diag_path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1_000_000) {
+        let _ = std::fs::rename(&path, path.with_extension("log.old"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let _ = writeln!(f, "{ms} {line}");
+    }
+}
+
+/// True when a model reply claims it could not see the screenshot it was given.
+pub fn reply_claims_blind(reply: &str) -> bool {
+    let l = reply.to_lowercase();
+    ["not visible to me", "isn't visible", "is not visible", "can't make out", "cannot make out", "no screenshot", "cannot see the screenshot", "can't see the screenshot", "cannot see", "can't see"]
+        .iter()
+        .any(|p| l.contains(p))
+}
+
+fn diag_run(cmd: &str, files: &str, t0: Instant, outcome: &str, stderr: &str, stdout: &str) {
+    let flat = |t: &str, n: usize| t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(n).collect::<String>();
+    let blind = if reply_claims_blind(stdout) { " BLIND" } else { "" };
+    diag_log(&format!(
+        "{outcome}{blind} {}ms cmd=`{}` {files} stderr=`{}` stdout=`{}`",
+        t0.elapsed().as_millis(),
+        flat(cmd, 90),
+        flat(stderr, 240),
+        flat(stdout, 140)
+    ));
+}
+
 /// Runs a slot command with `{name}` placeholders replaced by quoted paths and `stdin` piped in.
 /// `cancel` is polled while it runs; returning true kills the command (barge-in).
 pub fn run_command(cmd: &str, subs: &[(&str, &Path)], stdin: &str, timeout: Duration, cancel: Option<&dyn Fn() -> bool>) -> Result<String, String> {
     let mut line = cmd.trim().to_string();
     for (k, p) in subs {
-        line = line.replace(&format!("{{{k}}}"), &format!("'{}'", p.display()));
+        line = line.replace(&format!("{{{k}}}"), &quote_path(p));
     }
+    let t0 = Instant::now();
+    // File placeholders (the screenshot, the audio clip) with their size at launch: an empty or
+    // missing file explains a "blind" model better than anything the model says.
+    let files = subs
+        .iter()
+        .map(|(k, p)| format!("{k}={} ({} B)", p.display(), std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)))
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut child = shell(&line)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -74,11 +147,13 @@ pub fn run_command(cmd: &str, subs: &[(&str, &Path)], stdin: &str, timeout: Dura
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
+            diag_run(cmd, &files, t0, "TIMEOUT", "", "");
             return Err(format!("command timed out after {}s", timeout.as_secs()));
         }
         if cancel.is_some_and(|c| c()) {
             let _ = child.kill();
             let _ = child.wait();
+            diag_run(cmd, &files, t0, "PREEMPTED", "", "");
             return Err("PREEMPTED: generation changed mid-inference".into());
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -86,6 +161,7 @@ pub fn run_command(cmd: &str, subs: &[(&str, &Path)], stdin: &str, timeout: Dura
     let _ = writer.join();
     let out = out_t.join().unwrap_or_default();
     let err = err_t.join().unwrap_or_default();
+    diag_run(cmd, &files, t0, &format!("exit={}", status.code().map_or("signal".to_string(), |c| c.to_string())), &err, &out);
     if !status.success() {
         // CLIs disagree on where errors go, so show both streams.
         let tail = |t: &str| t.trim().chars().take(300).collect::<String>();
@@ -158,20 +234,32 @@ pub fn chat_json(
         return Err("slot not configured".into());
     }
     if !is_url(target) {
-        let img = image_jpeg.map(|b| {
+        // Each call gets its own private folder holding only this screenshot. `{image}` is the file;
+        // `{image_dir}` is the folder, for CLIs that grant file access per directory (Claude Code's
+        // `--add-dir` takes a directory, and must not be handed a shared temp folder).
+        let img_dir = image_jpeg.map(|b| {
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-            let p = std::env::temp_dir().join(format!("jarvis-slot-{}-{nanos}.jpg", std::process::id()));
-            let _ = std::fs::write(&p, b);
-            p
+            let dir = std::env::temp_dir().join(format!("jarvis-slot-{}-{nanos}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join("screen.jpg"), b);
+            dir
         });
+        let img = img_dir.as_ref().map(|d| d.join("screen.jpg"));
         let mut prompt = format!("{system}\n\n{user}");
         if let Some(p) = &img {
-            prompt.push_str(&format!("\n\nScreenshot (JPEG file): {}", p.display()));
+            prompt.push_str(&format!(
+                "\n\nScreenshot (JPEG file): {}\nOpen this file with your file-reading tool BEFORE answering; do not answer from the text above alone.",
+                p.display()
+            ));
         }
-        let subs: Vec<(&str, &Path)> = img.as_deref().map(|p| ("image", p)).into_iter().collect();
+        let mut subs: Vec<(&str, &Path)> = Vec::new();
+        if let (Some(f), Some(d)) = (img.as_deref(), img_dir.as_deref()) {
+            subs.push(("image", f));
+            subs.push(("image_dir", d));
+        }
         let res = run_command(target, &subs, &prompt, Duration::from_secs(timeout_secs), cancel);
-        if let Some(p) = img {
-            let _ = std::fs::remove_file(p);
+        if let Some(d) = img_dir {
+            let _ = std::fs::remove_dir_all(d);
         }
         return extract_json(&res?);
     }
@@ -272,6 +360,108 @@ mod tests {
         let t0 = Instant::now();
         let stop = || t0.elapsed() > Duration::from_millis(100);
         assert!(run_command("sleep 5", &[], "", Duration::from_secs(10), Some(&stop)).unwrap_err().contains("PREEMPTED"));
+    }
+
+    #[test]
+    fn command_prompt_tells_the_model_to_open_the_screenshot_file_first() {
+        // The echo command prints the prompt it receives on stdin, so we can inspect it.
+        #[cfg(windows)]
+        let cmd = "more";
+        #[cfg(not(windows))]
+        let cmd = "cat";
+        let out = chat_json_text_for_test(cmd, b"\xff\xd8x\xff\xd9");
+        assert!(out.contains("Screenshot (JPEG file):") && out.contains("screen.jpg"), "{out}");
+        assert!(out.contains("BEFORE answering"), "{out}");
+    }
+
+    /// Calls `chat_json` with a command that echoes its stdin, and returns the echoed prompt.
+    fn chat_json_text_for_test(cmd: &str, jpeg: &[u8]) -> String {
+        let err = chat_json(cmd, "", None, "SYS", "USER", Some(jpeg), None, 64, 10, None).unwrap_err();
+        err // the echoed text is not JSON, so it comes back inside the extraction error
+    }
+
+    #[test]
+    fn image_dir_is_a_private_folder_holding_only_the_screenshot_and_is_cleaned_up() {
+        // The command prints what is inside {image_dir} and whether {image} is inside it.
+        #[cfg(windows)]
+        let cmd = "dir /b {image_dir} & if exist {image} echo FILE-OK";
+        #[cfg(not(windows))]
+        let cmd = "ls -1 {image_dir}; test -s {image} && echo FILE-OK";
+        let jpeg = [0xFFu8, 0xD8, 1, 2, 3, 0xFF, 0xD9];
+        let v = chat_json_raw_for_test(cmd, &jpeg);
+        let listing = v.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>();
+        assert_eq!(listing, ["screen.jpg", "FILE-OK"], "folder must hold exactly the screenshot: {v:?}");
+    }
+
+    #[test]
+    fn chat_json_removes_its_private_image_folder_after_every_call() {
+        // The command echoes its own {image_dir}; that exact folder must be gone afterwards.
+        #[cfg(windows)]
+        let cmd = "echo DIR={image_dir}";
+        #[cfg(not(windows))]
+        let cmd = "echo DIR={image_dir}";
+        let msg = chat_json(cmd, "", None, "S", "U", Some(&[0xFF, 0xD8, 1, 0xFF, 0xD9]), None, 64, 10, None).unwrap_err();
+        let dir = msg
+            .split("DIR=")
+            .nth(1)
+            .map(|t| t.split_whitespace().next().unwrap_or("").trim_matches(['"', '\'']).to_string())
+            .expect("the command echoed its folder");
+        assert!(dir.contains("jarvis-slot-"), "{msg}");
+        assert!(!std::path::Path::new(&dir).exists(), "private folder {dir} was left behind");
+    }
+
+    /// Runs `cmd` through the same substitution path `chat_json` uses and returns its stdout.
+    fn chat_json_raw_for_test(cmd: &str, jpeg: &[u8]) -> String {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("jarvis-slot-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("screen.jpg");
+        std::fs::write(&f, jpeg).unwrap();
+        let out = run_command(cmd, &[("image", &f), ("image_dir", &dir)], "", Duration::from_secs(10), None).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        out
+    }
+
+    #[test]
+    fn placeholder_paths_survive_the_platform_shell() {
+        // Regression: single quotes are literal characters under cmd.exe, so a seat command
+        // like `type {wav}` received `'C:\...\clip.wav'` and could never open the file.
+        let dir = std::env::temp_dir().join(format!("jarvis slot's quote {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("clip.wav");
+        std::fs::write(&f, "payload").unwrap();
+        #[cfg(windows)]
+        let cmd = "type {wav}";
+        #[cfg(not(windows))]
+        let cmd = "cat {wav}";
+        let out = run_command(cmd, &[("wav", &f)], "", Duration::from_secs(10), None).unwrap();
+        assert_eq!(out, "payload");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_calls_are_logged_with_stderr_files_and_blind_tags() {
+        let log = std::env::temp_dir().join(format!("jarvis-diag-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        // SAFETY: only this test sets the variable (other tests merely append to the same file).
+        unsafe { std::env::set_var("JARVIS_DIAG_LOG", &log) };
+        let img = std::env::temp_dir().join(format!("jarvis-diag-img-{}.jpg", std::process::id()));
+        std::fs::write(&img, vec![7u8; 1234]).unwrap();
+        #[cfg(windows)]
+        let cmd = "echo warn-on-stderr 1>&2 & echo No screenshot is visible to me";
+        #[cfg(not(windows))]
+        let cmd = "echo warn-on-stderr 1>&2; echo No screenshot is visible to me";
+        let out = run_command(cmd, &[("image", &img)], "secret-prompt", Duration::from_secs(10), None).unwrap();
+        assert!(out.contains("No screenshot"));
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("exit=0"), "{text}");
+        assert!(text.contains("BLIND"), "a blind claim must be tagged: {text}");
+        assert!(text.contains("warn-on-stderr"), "stderr is kept even on success: {text}");
+        assert!(text.contains("(1234 B)"), "the file size at launch is recorded: {text}");
+        assert!(!text.contains("secret-prompt"), "the prompt must never be logged: {text}");
+        assert!(reply_claims_blind("I can't make out the screenshot") && !reply_claims_blind("Brave shows 2048"));
+        let _ = std::fs::remove_file(&log);
+        let _ = std::fs::remove_file(&img);
     }
 
     #[test]

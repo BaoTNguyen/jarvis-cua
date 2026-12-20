@@ -1,6 +1,7 @@
 //! Cross-platform OS abstraction layer for Linux, macOS, and Windows.
 
 pub mod background;
+pub mod clipboard;
 pub mod lease;
 pub mod linux;
 #[cfg(target_os = "linux")]
@@ -9,8 +10,16 @@ pub mod linux_atspi;
 pub mod linux_x11;
 #[cfg(target_os = "linux")]
 pub mod live_capture;
+pub mod frame;
+pub mod keys;
 pub mod macos;
+pub mod pointer;
+pub mod process;
 pub mod windows;
+#[cfg(windows)]
+pub mod windows_bg;
+#[cfg(windows)]
+pub mod windows_native;
 
 use std::sync::{Arc, Mutex};
 
@@ -117,7 +126,35 @@ pub fn live_or_fake_backends_with_stats() -> (
     )
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub fn live_or_fake_backends_with_stats() -> (Backends, bool, String, Option<()>) {
+    match (windows_native::WinCapture::connect(), windows_native::WinInput::connect()) {
+        (Ok(cap), Ok(inp)) => {
+            let b = Backends {
+                os_summary: "Windows (GDI capture + SendInput + EnumWindows)".into(),
+                capture: Box::new(cap),
+                ax: Box::new(fakes::FakeAx),
+                input: Box::new(inp),
+                probe: Box::new(process::SysinfoProbe),
+                ref_driver: None,
+            };
+            (
+                b,
+                true,
+                "Live Windows backend active (GDI capture + SendInput; Drive mode only)".into(),
+                None,
+            )
+        }
+        (Err(e), _) | (_, Err(e)) => (
+            fake_backends(),
+            false,
+            format!("Windows live backend unavailable ({e}); using fakes"),
+            None,
+        ),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn live_or_fake_backends_with_stats() -> (Backends, bool, String, Option<()>) {
     (
         fake_backends(),
@@ -138,7 +175,11 @@ pub fn start_global_killswitch(
             linux_x11::spawn_killswitch_monitor(kill, bind_state);
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        windows_native::spawn_killswitch_monitor(kill, bind_state);
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (kill, bind_state);
     }

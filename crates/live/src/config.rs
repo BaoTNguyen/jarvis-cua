@@ -58,6 +58,21 @@ fn pick_target(url: &str, command: &str) -> String {
     if command.trim().is_empty() { url.trim().to_string() } else { command.trim().to_string() }
 }
 
+/// Which sensors are on. Mic and screen are the only inputs Jarvis has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputsConfig {
+    /// Hands-free voice (microphone + VAD + STT).
+    pub mic: bool,
+    /// Continuous screen capture, and every tool that reads the screen.
+    pub screen: bool,
+}
+
+impl Default for InputsConfig {
+    fn default() -> Self {
+        Self { mic: true, screen: true }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlsConfig {
     /// Any key or modifier+key combo (e.g. "Escape", "F12", "Pause", "Super+Escape", "Ctrl+Shift+Space").
@@ -90,6 +105,7 @@ pub struct JarvisConfig {
     /// OR point-based like UI-TARS-1.5-7B / UGround `/v1/chat/completions`).
     pub grounder: SlotConfig,
     pub controls: ControlsConfig,
+    pub inputs: InputsConfig,
 }
 
 impl Default for JarvisConfig {
@@ -107,6 +123,7 @@ impl Default for JarvisConfig {
             system1: SlotConfig::default(),
             grounder: SlotConfig::default(),
             controls: ControlsConfig::default(),
+            inputs: InputsConfig::default(),
         }
     }
 }
@@ -276,6 +293,8 @@ pub fn parse_toml(raw: &str) -> JarvisConfig {
             ("controls", "keep_log") => {
                 cfg.controls.keep_log = val.eq_ignore_ascii_case("true") || val == "1";
             }
+            ("inputs", "mic") => cfg.inputs.mic = val.eq_ignore_ascii_case("true") || val == "1",
+            ("inputs", "screen") => cfg.inputs.screen = val.eq_ignore_ascii_case("true") || val == "1",
             ("controls", "ui_port") => {
                 if let Ok(p) = val.parse::<u16>() {
                     cfg.controls.ui_port = p;
@@ -426,9 +445,8 @@ fn detect_active_agent_seat() -> Option<&'static str> {
     None
 }
 
-fn detect_cloud_brain_from_env() -> Option<(BrainConfig, &'static str)> {
-    // OpenAI-compatible vision endpoints for major cloud providers.
-    let providers: [(&str, &str, &str); 7] = [
+/// OpenAI-compatible vision endpoints for the major cloud providers: (key env var, URL, model).
+pub const CLOUD_PROVIDERS: [(&str, &str, &str); 7] = [
         (
             "ANTHROPIC_API_KEY",
             "https://api.anthropic.com/v1/chat/completions",
@@ -464,8 +482,10 @@ fn detect_cloud_brain_from_env() -> Option<(BrainConfig, &'static str)> {
             "https://api.fireworks.ai/inference/v1/chat/completions",
             "accounts/fireworks/models/qwen2p5-vl-32b-instruct",
         ),
-    ];
-    for (env_name, url, model) in providers {
+];
+
+fn detect_cloud_brain_from_env() -> Option<(BrainConfig, &'static str)> {
+    for (env_name, url, model) in CLOUD_PROVIDERS {
         if JarvisConfig::resolve_api_key(env_name).is_some() {
             return Some((
                 BrainConfig {
@@ -493,6 +513,7 @@ pub fn discover_running_config() -> (JarvisConfig, BrainDiscovery) {
         system1: SlotConfig::default(),
         grounder: SlotConfig::default(),
         controls: ControlsConfig::default(),
+        inputs: InputsConfig::default(),
     };
 
     // 1. Brain (Slot 1): probe common local OpenAI-compatible servers in priority order.
@@ -585,7 +606,8 @@ pub fn render_toml(cfg: &JarvisConfig) -> String {
 #   local/custom endpoint: url (+ model)
 #   cloud API:             url + model + api_key_env (the NAME of the env var holding your key)
 #   seat or any program:   command, e.g. your agent CLI. It gets the prompt on stdin ({{image}} is the
-#                          screenshot path; {{wav}} the audio for [stt]) and prints the reply.
+#                          screenshot path, {{image_dir}} a private folder holding only that file;
+#                          {{wav}} the audio for [stt]) and prints the reply.
 # LLM slots (brain, system1, grounder) speak OpenAI-compatible /v1/chat/completions, which local
 # servers and the major cloud APIs all serve.
 #
@@ -639,7 +661,16 @@ allow_control = {allow_control}
 keep_log = {keep_log}
 # Local port for the compact Control Panel & Live Log UI.
 ui_port = {ui_port}
+
+[inputs]
+# The only two sensors Jarvis has. Both are toggleable live in the Control Panel / native UI.
+# mic: hands-free voice (microphone capture + voice detection + STT). false = the mic is closed.
+mic = {inputs_mic}
+# screen: continuous frames and every tool that reads the screen. false = no model sees the screen.
+screen = {inputs_screen}
 "#,
+        inputs_mic = cfg.inputs.mic,
+        inputs_screen = cfg.inputs.screen,
         brain_url = cfg.brain.url,
         brain_model = cfg.brain.model,
         brain_key = cfg.brain.api_key_env,
@@ -832,6 +863,29 @@ pub fn run_doctor(cfg: &JarvisConfig) -> bool {
     brain_ok && stt_ok && sys1_ok && grounder_ok
 }
 
+/// One real request against a single configured slot, in the format the live loop uses. This is
+/// the same check `doctor` runs, exposed so the UI's "Test" button does exactly the same thing.
+pub fn probe_slot(cfg: &JarvisConfig, slot: &str) -> Result<String, String> {
+    let jpeg = test_screenshot();
+    match slot {
+        "brain" => doctor_brain(cfg, &jpeg),
+        "stt" => crate::duplex::stt_self_test(&cfg.stt)
+            .map(|ms| format!("transcribed a test clip in {ms:.0} ms")),
+        "system1" => crate::llm::decide_with_gliner(&cfg.system1, "scroll down")
+            .map(|(intent, _, ms)| format!("routed \"scroll down\" as {intent} in {ms:.0} ms"))
+            .ok_or_else(|| "gave no routing decision for \"scroll down\"".to_string()),
+        "grounder" => {
+            if cfg.grounder_is_box_detector() {
+                return probe_url(&cfg.grounder.url).map(|ms| format!("box detector reachable ({ms:.0} ms)"));
+            }
+            let t0 = Instant::now();
+            jarvis_core::slot::ground_point(&cfg.grounder.target(), &cfg.grounder.model, cfg.grounder.key().as_deref(), "the black square", &jpeg, [320, 200])
+                .map(|hit| format!("{} in {:.0} ms", hit.map_or("answered: not found".into(), |(x, y)| format!("pointed at {x},{y}; square spans 200-260,60-120")), t0.elapsed().as_secs_f64() * 1000.0))
+        }
+        other => Err(format!("unknown slot '{other}'")),
+    }
+}
+
 fn describe(s: &SlotConfig) -> String {
     let t = s.target();
     let how = if !jarvis_core::slot::is_url(&t) {
@@ -939,6 +993,23 @@ pub fn print_mcp_setup_json(cfg: &JarvisConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inputs_default_on_parse_and_round_trip() {
+        assert!(JarvisConfig::default().inputs.mic && JarvisConfig::default().inputs.screen);
+        let mut c = parse_toml("[inputs]
+mic = false
+screen = true
+");
+        assert!(!c.inputs.mic && c.inputs.screen);
+        c.inputs.screen = false;
+        let back = parse_toml(&render_toml(&c));
+        assert_eq!(back.inputs, c.inputs);
+        // Old config files without [inputs] keep both sensors on.
+        assert!(parse_toml("[brain]
+mode = \"standard\"
+").inputs.mic);
+    }
 
     #[test]
     fn parses_omni_and_grounder_slots_from_toml() {

@@ -10,6 +10,7 @@ license.workspace = true
 jarvis-core.workspace = true
 image.workspace = true
 serde_json.workspace = true
+sysinfo = { version = "0.37", default-features = false, features = ["system", "user"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.13", features = ["randr", "xtest", "composite", "xinput"] }
@@ -18,3 +19,20 @@ zbus = { version = "5", default-features = false, features = ["blocking-api", "t
 # Future OS backends:
 # [target.'cfg(target_os = "macos")'.dependencies]   -> objc2, objc2-app-kit, objc2-screen-capture-kit, core-graphics
 # [target.'cfg(target_os = "windows")'.dependencies] -> windows
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+arboard = { version = "3", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_Xps",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

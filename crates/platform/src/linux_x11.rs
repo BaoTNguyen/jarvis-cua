@@ -1155,7 +1155,11 @@ fn launch_target(target: &str, display_override: Option<&str>) -> Result<(), Str
         ("xdg-open".into(), vec![t.to_string()])
     } else if std::path::Path::new(t).exists() {
         ("xdg-open".into(), vec![t.to_string()])
-    } else if let Some(desktop_id) = resolve_desktop_id(t) {
+    } else if let Some(desktop_id) = resolve_desktop_id(t)
+        // `gtk-launch` ships in libgtk-3-bin, which minimal/server images lack even when the app
+        // itself (and its .desktop file) is installed: fall through to running the binary.
+        && find_executable_in_path("gtk-launch").is_some()
+    {
         ("gtk-launch".into(), vec![desktop_id])
     } else if let Some(exe) = find_executable_in_path(&t.to_ascii_lowercase()) {
         (exe.to_string_lossy().into_owned(), Vec::new())
@@ -1232,12 +1236,18 @@ fn spawn_detached(bin: &str, args: &[String], display_override: Option<&str>) ->
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("MOZ_NO_REMOTE"); // would break the isolated browser's per-profile remoting
     }
-    cmd.args(args)
+    let mut child = cmd
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("failed to launch {bin}: {e}"))?;
+    // Dropping a `Child` never reaps it, so every app the agent opened and later closed would stay
+    // a zombie for the life of this (long-running) server. One parked thread per app reaps it.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
 

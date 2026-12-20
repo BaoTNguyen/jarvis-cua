@@ -1119,11 +1119,7 @@ impl ServerState {
                 let confirm = args["confirm"].as_bool().unwrap_or(false);
                 match action {
                     "read" => {
-                        let out = std::process::Command::new("xclip")
-                            .args(["-o", "-selection", "clipboard"])
-                            .output()
-                            .map_err(|e| format!("xclip read failed: {e}"))?;
-                        let raw = String::from_utf8_lossy(&out.stdout).into_owned();
+                        let raw = jarvis_platform::clipboard::read_text()?;
                         let redacted = redact_pii_with_gliner(&self.local_models, &raw);
                         Ok(json!({ "content": [{ "type": "text", "text": redacted }] }))
                     }
@@ -1151,15 +1147,7 @@ impl ServerState {
                                 "content": [{ "type": "text", "text": format!("DRY-RUN: clipboard write ({} bytes)", text.len()) }]
                             }));
                         }
-                        let mut child = std::process::Command::new("xclip")
-                            .args(["-i", "-selection", "clipboard"])
-                            .stdin(std::process::Stdio::piped())
-                            .spawn()
-                            .map_err(|e| format!("xclip write spawn failed: {e}"))?;
-                        if let Some(mut stdin) = child.stdin.take() {
-                            let _ = stdin.write_all(text.as_bytes());
-                        }
-                        let _ = child.wait();
+                        jarvis_platform::clipboard::write_text(text)?;
                         Ok(json!({
                             "content": [{ "type": "text", "text": format!("CLIPBOARD_WRITTEN: {} bytes", text.len()) }]
                         }))
@@ -1341,7 +1329,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_clipboard",
-            "description": "On-demand clipboard read/write (via xclip) with safety_gate and optional GLiNER PII redaction.",
+            "description": "On-demand clipboard read/write (xclip on Linux, native clipboard on Windows/macOS) with safety_gate and optional GLiNER PII redaction.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1434,11 +1422,19 @@ fn main() {
     };
 
     if let Some(sock) = stream_socket {
-        if let Err(err) = stream::start_stream_socket(sock.clone(), !live && !background, state.kill.clone()) {
-            eprintln!("[jarvis-mcp] stream socket failed: {err}");
-            std::process::exit(2);
+        match stream::start_stream_socket(sock.clone(), !live && !background, state.kill.clone()) {
+            Ok(()) => eprintln!("[jarvis-mcp] live change-gated stream socket listening at {sock}"),
+            // Unix: the socket is expected to work, so a failure is a real error.
+            #[cfg(unix)]
+            Err(err) => {
+                eprintln!("[jarvis-mcp] stream socket failed: {err}");
+                std::process::exit(2);
+            }
+            // Elsewhere there is no socket transport yet: run without streamed frames / barge-in
+            // (tools like desktop_look still work) instead of refusing to start.
+            #[cfg(not(unix))]
+            Err(err) => eprintln!("[jarvis-mcp] stream socket disabled: {err}"),
         }
-        eprintln!("[jarvis-mcp] live change-gated stream socket listening at {sock}");
     }
 
     let t0 = Instant::now();

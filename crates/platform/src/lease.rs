@@ -6,12 +6,17 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use jarvis_core::background::{LeaseKind, ProcessLease, ReapReport, is_protected_browser_exe};
 
+#[cfg(unix)]
 const TERM_WAIT_MS: u64 = 3_000;
+#[cfg(unix)]
 const POLL_MS: u64 = 100;
 
 /// Returns the user-private lease directory (`~/.local/state/jarvis-cua/leases` or `JARVIS_LEASE_DIR`).
@@ -62,6 +67,8 @@ pub struct LiveProc {
     pub start_time: String,
     pub cmdline: String,
     pub uid: u32,
+    /// Executable file name (used for the protected-browser guard).
+    pub exe: String,
 }
 
 #[cfg(target_os = "linux")]
@@ -90,51 +97,43 @@ pub fn inspect_live_proc(pid: u32) -> Option<LiveProc> {
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(0);
 
+    let exe = cmdline
+        .split_whitespace()
+        .next()
+        .and_then(|p| Path::new(p).file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
     Some(LiveProc {
         pid,
         start_time,
         cmdline,
         uid,
+        exe,
     })
 }
 
 #[cfg(not(target_os = "linux"))]
 pub fn inspect_live_proc(pid: u32) -> Option<LiveProc> {
-    // Portable fallback for macOS/Unix via `ps`; Windows returns None until Win32 adapter is wired.
-    #[cfg(unix)]
-    {
-        let out = Command::new("ps")
-            .args(["-ww", "-p", &pid.to_string(), "-o", "uid=,lstart=,command="])
-            .env("LC_ALL", "C")
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
+    // macOS / Windows / other Unix: identity via `sysinfo` (start time + command line).
+    let id = crate::process::live_identity(pid)?;
+    Some(LiveProc { pid, start_time: id.start_time, cmdline: id.cmdline, uid: id.uid, exe: id.exe })
+}
+
+/// Like [`inspect_live_proc`], but waits out the fork→exec window. Immediately after `spawn()` a
+/// Linux child's `/proc/<pid>/cmdline` still shows its *parent's* command line; a lease recorded
+/// then would never match later, so the reaper would skip it and leak the process.
+fn inspect_settled_proc(pid: u32) -> Option<LiveProc> {
+    let parent = inspect_live_proc(std::process::id()).map(|p| p.cmdline);
+    let mut last = None;
+    for _ in 0..100 {
+        last = inspect_live_proc(pid);
+        match (&last, &parent) {
+            (Some(l), Some(par)) if &l.cmdline == par => std::thread::sleep(std::time::Duration::from_millis(10)),
+            _ => break,
         }
-        let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if line.is_empty() {
-            return None;
-        }
-        let mut parts = line.split_whitespace();
-        let uid = parts.next()?.parse::<u32>().ok()?;
-        let start_parts: Vec<&str> = parts.by_ref().take(5).collect();
-        if start_parts.len() < 5 {
-            return None;
-        }
-        let start_time = start_parts.join(" ");
-        let cmdline = parts.collect::<Vec<_>>().join(" ");
-        Some(LiveProc {
-            pid,
-            start_time,
-            cmdline,
-            uid,
-        })
     }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        None
-    }
+    last
 }
 
 /// Records a new lease for a spawned helper or virtual display process.
@@ -144,15 +143,9 @@ pub fn record_lease(
     display: Option<String>,
     session_id: String,
 ) -> Result<ProcessLease, String> {
-    let live = inspect_live_proc(pid)
+    let live = inspect_settled_proc(pid)
         .ok_or_else(|| format!("cannot inspect spawned pid {pid} to create lease"))?;
-    let exe = live
-        .cmdline
-        .split_whitespace()
-        .next()
-        .and_then(|p| Path::new(p).file_name())
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
+    let exe = live.exe.as_str();
     if is_protected_browser_exe(exe) {
         return Err(format!("refusing to lease protected browser executable '{exe}'"));
     }
@@ -231,13 +224,7 @@ pub fn reap_leases(apply: bool, session_filter: Option<&str>) -> Result<ReapRepo
         };
 
         // Strict PID-reuse & ownership check.
-        let exe = live
-            .cmdline
-            .split_whitespace()
-            .next()
-            .and_then(|p| Path::new(p).file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
+        let exe = live.exe.as_str();
         if live.start_time != lease.start_time
             || live.cmdline != lease.cmdline
             || live.uid != lease.uid
@@ -300,8 +287,8 @@ fn terminate_verified_pid(pid: u32, expected_start: &str) -> bool {
 }
 
 #[cfg(not(unix))]
-fn terminate_verified_pid(_pid: u32, _expected_start: &str) -> bool {
-    false
+fn terminate_verified_pid(pid: u32, expected_start: &str) -> bool {
+    crate::process::kill_if_start_matches(pid, expected_start)
 }
 
 #[cfg(test)]
@@ -309,12 +296,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn current_process_is_inspectable_on_linux() {
-        #[cfg(target_os = "linux")]
-        {
-            let me = inspect_live_proc(std::process::id()).expect("self proc inspectable");
-            assert_eq!(me.pid, std::process::id());
-            assert!(!me.start_time.is_empty());
-        }
+    fn current_process_is_inspectable_on_every_os() {
+        let me = inspect_live_proc(std::process::id()).expect("self proc inspectable");
+        assert_eq!(me.pid, std::process::id());
+        assert!(!me.start_time.is_empty());
+        assert!(!me.exe.is_empty());
+    }
+
+    fn sleeper() -> std::process::Child {
+        #[cfg(windows)]
+        let mut c = std::process::Command::new("ping");
+        #[cfg(windows)]
+        c.args(["-n", "60", "127.0.0.1"]);
+        #[cfg(not(windows))]
+        let mut c = std::process::Command::new("sleep");
+        #[cfg(not(windows))]
+        c.arg("60");
+        c.stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleeper")
+    }
+
+    /// Single test owns `JARVIS_LEASE_DIR` (process-global env) for the whole lease lifecycle.
+    #[test]
+    fn lease_lifecycle_reaps_owned_process_and_never_a_reused_pid() {
+        let dir = std::env::temp_dir().join(format!("jarvis-lease-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // SAFETY: only this test touches the variable.
+        unsafe { std::env::set_var("JARVIS_LEASE_DIR", &dir) };
+
+        // 1. Dry run reports but does not kill; apply kills.
+        let mut child = sleeper();
+        let lease = record_lease(LeaseKind::Helper, child.id(), None, "sess_a".into()).unwrap();
+        let dry = reap_leases(false, Some("sess_a")).unwrap();
+        assert!(dry.dry_run && dry.ended.len() == 1, "{dry:?}");
+        assert!(child.try_wait().unwrap().is_none(), "dry run must not kill");
+        let done = reap_leases(true, Some("sess_a")).unwrap();
+        assert_eq!(done.ended.len(), 1, "{done:?}");
+        assert_eq!(done.still_alive, 0);
+        let _ = child.wait();
+
+        // 2. A lease whose start_time no longer matches (PID reuse) must never kill the process.
+        let mut victim = sleeper();
+        let mut forged = record_lease(LeaseKind::Helper, victim.id(), None, "sess_b".into()).unwrap();
+        forged.start_time = "1".into();
+        fs::write(
+            lease_dir().unwrap().join(format!("{}.json", forged.id)),
+            serde_json::to_string(&forged).unwrap(),
+        )
+        .unwrap();
+        let r = reap_leases(true, Some("sess_b")).unwrap();
+        assert_eq!(r.skipped_mismatch, 1, "{r:?}");
+        assert!(r.ended.is_empty());
+        assert!(victim.try_wait().unwrap().is_none(), "reused PID must survive");
+        let _ = victim.kill();
+        let _ = victim.wait();
+
+        // 3. Stale lease for an exited process is cleaned up without error.
+        let mut gone = sleeper();
+        let _ = record_lease(LeaseKind::Helper, gone.id(), None, "sess_c".into()).unwrap();
+        let _ = gone.kill();
+        let _ = gone.wait();
+        let r = reap_leases(true, Some("sess_c")).unwrap();
+        assert!(r.ended.is_empty() && r.inspected == 1, "{r:?}");
+        let _ = lease;
+        let _ = fs::remove_dir_all(&dir);
     }
 }

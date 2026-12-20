@@ -1,5 +1,11 @@
 //! Pure-Rust CLI entrypoint (`jarvis-live`) for duplex A/V, click-through HUD, and eval.
 
+mod attach;
+mod audio_pcm;
+mod inputs;
+mod stream_conn;
+#[cfg(not(target_os = "linux"))]
+mod mic;
 mod config;
 mod duplex;
 mod eval;
@@ -37,7 +43,8 @@ fn print_help() {
            jarvis-live init [--force]                   Auto-discover active models (local, cloud API, or seat) -> ~/.config/jarvis-cua/config.toml\n\
            jarvis-live configure [--config PATH] [--seat] [--brain-url URL] [--brain-model ID] [--brain-key-env ENV] [--brain-mode standard|omni|seat] [--stt-url URL] [--stt-key-env ENV] [--system1-url URL] [--system1-model ID] [--grounder-url URL] [--grounder-model ID] [--hotkey KEY] [--allow-control] [--deny-control]\n\
            jarvis-live ui [--config PATH] [--port N] [--demo] [--tab live|history] [--web] [--screenshot PATH]  Launch the native GPU Control Panel & History/Flame Graph UI\n\
-           jarvis-live doctor [--config PATH]           Probe all configured model slots (brain/stt/system1/grounder)\n\
+           jarvis-live attach [list [--json] | use <slot> <id> | test <slot> <id>] [--config PATH]  Find running models/agents/speech models and plug them into a slot
+\n           jarvis-live doctor [--config PATH]           Probe all configured model slots (brain/stt/system1/grounder)\n\
            jarvis-live mcp-config [--config PATH]       Print ready-to-paste MCP client JSON for jarvis-mcp\n\
            jarvis-live duplex [--config PATH] [--omni] [--live] [--background] [--hud] [--stdin] [--audio-device DEV] [--run-dir DIR] [--save-frames] [--exit-on-done] [--task \"...\"] [--endpoint URL] [--model ID] [--gliner-url URL] [--omniparser-url URL] [--grounder-url URL] [--grounder-model ID] [--stt-url URL] [--max-turns N]\n\
            jarvis-live harness --task \"...\" [--barge-in \"...\"] [--barge-in-delay-secs S] [--voice slt|rms|awb|kal16] [--speech-profile clean|natural|stutter|noisy_room] [--tts-url URL] [--ambient-noise F] [--text-only] [--max-turns N] [--timeout-secs S] [--min-screen-changes N] [--max-wer F] [--max-wall-ms MS] [--verify-act-contains STR] [--verify-file-exists PATH] [--verify-window-title STR] [--out-dir DIR]\n\
@@ -327,6 +334,7 @@ fn main() {
                 state: ui_state,
                 allow_control: allow_flag,
                 hotkey_spec: hk_spec,
+                inputs: inputs::InputFlags::new(cfg.inputs.mic, cfg.inputs.screen),
                 config_path: cfg_path,
                 on_interrupt: Arc::new(move || {
                     if let Ok(mut s) = ui_state_int.lock() {
@@ -390,9 +398,11 @@ fn main() {
                 background: false,
                 hud: false,
                 stdin_mode: false,
+                mic_on: cfg.inputs.mic,
+                screen_on: cfg.inputs.screen,
                 vad_rms: 120,
                 vad_silence_ms: 800,
-                stream_socket: format!("/tmp/jarvis-stream-{}.sock", std::process::id()),
+                stream_socket: stream_conn::default_address(std::process::id()),
                 smoke_seconds: 0.0,
                 task: String::new(),
                 endpoint: cfg.brain.target(),
@@ -432,6 +442,14 @@ fn main() {
                     }
                     "--hud" => d.hud = true,
                     "--stdin" => d.stdin_mode = true,
+                    "--mic" | "--screen" => {
+                        let on = !matches!(it.next().as_deref(), Some("off" | "false" | "0"));
+                        if a == "--mic" {
+                            d.mic_on = on;
+                        } else {
+                            d.screen_on = on;
+                        }
+                    }
                     "--omni" => d.omni_mode = true,
                     "--allow-control" => d.allow_control = true,
                     "--hotkey" => {
@@ -660,6 +678,36 @@ fn main() {
                     eprintln!("[jarvis-live] eval error: {err}");
                     std::process::exit(2);
                 }
+            }
+        }
+        "attach" => {
+            std::process::exit(attach::cli(args.collect()));
+        }
+        "mic-stream" => {
+            // Internal: raw 16 kHz mono s16le microphone stream for the voice pipeline (Windows/macOS).
+            #[cfg(not(target_os = "linux"))]
+            {
+                let (mut device, mut list) = (String::new(), false);
+                while let Some(a) = args.next() {
+                    match a.as_str() {
+                        "--device" => device = args.next().unwrap_or_default(),
+                        "--list" => list = true,
+                        _ => {}
+                    }
+                }
+                if list {
+                    for d in mic::list_devices() {
+                        println!("{d}");
+                    }
+                } else if let Err(e) = mic::stream_to_stdout(&device) {
+                    eprintln!("[mic-stream] {e}");
+                    std::process::exit(2);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                eprintln!("mic-stream is not used on Linux; voice capture uses parecord/arecord/pw-record");
+                std::process::exit(2);
             }
         }
         "listen" => {

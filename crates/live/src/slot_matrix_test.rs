@@ -101,7 +101,35 @@ fn slot(kind: &str, port: u16, path: &str, seat_cmd: &str) -> SlotConfig {
     }
 }
 
+/// Seat fakes behave like agent CLIs: prompt on stdin, file paths as placeholders,
+/// replies wrapped in prose or fences. POSIX uses `sh`; Windows uses PowerShell scripts
+/// (cmd.exe has no stdin-reading builtins), so the same 12 combinations run on every OS.
 #[cfg(unix)]
+fn seat_fakes(_dir: &std::path::Path) -> (String, String, String, String) {
+    (
+        format!("p=$(cat); test -s {{image}} && case \"$p\" in *Task:*) printf 'Sure.\n```json\n%s\n```\n' '{BRAIN_REPLY}';; esac"),
+        "test -s {wav} && echo hello".to_string(),
+        format!("cat >/dev/null; echo '{DECIDE_REPLY}'"),
+        format!("cat >/dev/null; test -s {{image}} && echo '{POINT_REPLY}'"),
+    )
+}
+
+#[cfg(windows)]
+fn seat_fakes(dir: &std::path::Path) -> (String, String, String, String) {
+    let script = |name: &str, body: String| {
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        format!("powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"", p.display())
+    };
+    let nonempty = "(Get-Item -LiteralPath $args[0]).Length -gt 0";
+    (
+        format!("{} {{image}}", script("brain.ps1", format!("$p=[Console]::In.ReadToEnd(); if ({nonempty} -and $p -match 'Task:') {{ 'Sure.'; '```json'; '{BRAIN_REPLY}'; '```' }}"))),
+        format!("{} {{wav}}", script("stt.ps1", format!("if ({nonempty}) {{ 'hello' }}"))),
+        script("s1.ps1", format!("[Console]::In.ReadToEnd() | Out-Null; '{DECIDE_REPLY}'")),
+        format!("{} {{image}}", script("g.ps1", format!("[Console]::In.ReadToEnd() | Out-Null; if ({nonempty}) {{ '{POINT_REPLY}' }}"))),
+    )
+}
+
 #[test]
 fn every_slot_works_with_every_access_type() {
     // SAFETY: only this test reads this variable.
@@ -115,12 +143,7 @@ fn every_slot_works_with_every_access_type() {
     let jpeg = b"\xff\xd8fake-jpeg\xff\xd9".to_vec();
     let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
 
-    // Seat fakes behave like agent CLIs: prompt on stdin, file paths as placeholders,
-    // replies wrapped in prose or fences.
-    let brain_cmd = format!("p=$(cat); test -s {{image}} && case \"$p\" in *Task:*) printf 'Sure.\\n```json\\n%s\\n```\\n' '{BRAIN_REPLY}';; esac");
-    let stt_cmd = "test -s {wav} && echo hello".to_string();
-    let s1_cmd = format!("cat >/dev/null; echo '{DECIDE_REPLY}'");
-    let g_cmd = format!("cat >/dev/null; test -s {{image}} && echo '{POINT_REPLY}'");
+    let (brain_cmd, stt_cmd, s1_cmd, g_cmd) = seat_fakes(&dir);
 
     let mut results = Vec::new();
     for kind in ["local", "api", "seat"] {

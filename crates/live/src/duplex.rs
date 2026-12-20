@@ -38,14 +38,17 @@ use crate::llm::{
 };
 use crate::mcp_client::McpClient;
 
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
+use crate::stream_conn::StreamConn;
 
 pub struct DuplexArgs {
     pub live: bool,
     pub background: bool,
     pub hud: bool,
     pub stdin_mode: bool,
+    /// Initial state of the hands-free voice input (toggleable live).
+    pub mic_on: bool,
+    /// Initial state of the screen input (toggleable live).
+    pub screen_on: bool,
     pub vad_rms: u32,
     pub vad_silence_ms: u64,
     pub stream_socket: String,
@@ -949,7 +952,29 @@ pub fn run_stt(wav: &Path, stt: &SlotConfig) -> Result<String, String> {
         .ok_or_else(|| format!("STT {url} returned no JSON \"text\": {}", body.chars().take(200).collect::<String>()))
 }
 
-fn pick_audio_cmd(device: &str) -> Option<(&'static str, Vec<String>)> {
+/// Picks the microphone capture command: returns `(program, args)` producing raw 16 kHz mono
+/// s16le on stdout. Windows/macOS use this binary's own `mic-stream` (WASAPI/CoreAudio);
+/// Linux uses parecord, then arecord, then pw-record.
+fn pick_audio_cmd(device: &str) -> Option<(String, Vec<String>)> {
+    let dev = device.trim();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let exe = std::env::current_exe().ok()?;
+        let mut args = vec!["mic-stream".to_string()];
+        if !dev.is_empty() {
+            args.push("--device".into());
+            args.push(dev.into());
+        }
+        Some((exe.to_string_lossy().into_owned(), args))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        pick_linux_audio_cmd(dev).map(|(b, a)| (b.to_string(), a))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pick_linux_audio_cmd(device: &str) -> Option<(&'static str, Vec<String>)> {
     let dev = device.trim();
     let candidates: [(&'static str, Vec<String>); 3] = [
         (
@@ -1019,8 +1044,7 @@ fn pick_audio_cmd(device: &str) -> Option<(&'static str, Vec<String>)> {
     None
 }
 
-#[cfg(unix)]
-fn send_stream_control(writer: &Mutex<Option<UnixStream>>, kind: &str) {
+fn send_stream_control(writer: &Mutex<Option<StreamConn>>, kind: &str) {
     if let Ok(mut guard) = writer.lock()
         && let Some(ref mut stream) = *guard
     {
@@ -1032,6 +1056,34 @@ fn send_stream_control(writer: &Mutex<Option<UnixStream>>, kind: &str) {
 
 /// Spawns an isolated `jarvis-mcp --background` (`Xephyr`) worker for a background task
 /// so it executes in parallel without touching the user's cursor or foreground windows.
+/// Stop retrying after this many consecutive brain failures.
+const MAX_BRAIN_ERRORS: usize = 3;
+
+/// Failures a retry can never fix: usage/spend limits, rate limits that name a reset time, and
+/// authentication or login problems. These stop the task on the first occurrence.
+pub fn brain_error_is_fatal(err: &str) -> bool {
+    let l = err.to_ascii_lowercase();
+    [
+        "spend limit",
+        "usage limit",
+        "rate limit",
+        "limit resets",
+        "usage-credits",
+        "quota",
+        "insufficient credit",
+        "credit balance",
+        "not logged in",
+        "please run /login",
+        "invalid api key",
+        "invalid x-api-key",
+        "authentication",
+        "unauthorized",
+        "401",
+    ]
+    .iter()
+    .any(|p| l.contains(p))
+}
+
 fn spawn_background_job(
     job_id: u64,
     task: String,
@@ -1040,12 +1092,14 @@ fn spawn_background_job(
     api_key: String,
     system1: SlotConfig,
     ev_tx: mpsc::Sender<Event>,
+    inputs: Arc<crate::inputs::InputFlags>,
 ) {
     thread::Builder::new()
         .name(format!("jarvis-bg-job-{job_id}"))
         .spawn(move || {
             let run = (|| -> Result<String, String> {
                 let bg_mcp = McpClient::spawn(&["--background".into()])?;
+                bg_mcp.set_input_gate(inputs);
                 bg_mcp.call("initialize", json!({}))?;
                 let mut history = Vec::new();
                 let gliner_hint = query_gliner(&system1, &task);
@@ -1280,6 +1334,9 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
     mcp_args.extend(crate::config::grounder_mcp_args(&args.grounder));
 
     let mcp = Arc::new(McpClient::spawn(&mcp_args)?);
+    // Typed-only sessions (`--stdin`) start with the mic off; either input can be toggled later.
+    let inputs = crate::inputs::InputFlags::new(args.mic_on && !args.stdin_mode, args.screen_on);
+    mcp.set_input_gate(inputs.clone());
     let _ = mcp.call("initialize", json!({}))?;
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -1327,6 +1384,7 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
             state: ui_state.clone(),
             allow_control: allow_control_flag.clone(),
             hotkey_spec: hotkey_spec.clone(),
+            inputs: inputs.clone(),
             config_path: args.config_path.clone(),
             on_interrupt: Arc::new(move || {
                 gen_ui.fetch_add(1, Ordering::Relaxed);
@@ -1403,23 +1461,33 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
             .ok();
     }
 
-    #[cfg(unix)]
-    let stream_writer: Arc<Mutex<Option<UnixStream>>> = Arc::new(Mutex::new(None));
+    let stream_writer: Arc<Mutex<Option<StreamConn>>> = Arc::new(Mutex::new(None));
 
     // Track 1: Change-gated video receiver
-    #[cfg(unix)]
     {
         let sock = args.stream_socket.clone();
         let stop_v = stop.clone();
         let stats_v = stats.clone();
         let frame_v = latest_frame.clone();
         let writer_v = stream_writer.clone();
+        let inputs_v = inputs.clone();
 
         thread::Builder::new()
             .name("jarvis-duplex-video".into())
             .spawn(move || {
                 while !stop_v.load(Ordering::Relaxed) {
-                    let Ok(stream) = UnixStream::connect(&sock) else {
+                    // Screen off: hold no connection (the server stops capturing when it closes).
+                    if !inputs_v.screen_on() {
+                        if let Ok(mut g) = writer_v.lock() {
+                            *g = None;
+                        }
+                        if let Ok(mut f) = frame_v.lock() {
+                            *f = None;
+                        }
+                        thread::sleep(Duration::from_millis(150));
+                        continue;
+                    }
+                    let Ok(stream) = StreamConn::connect(&sock) else {
                         thread::sleep(Duration::from_millis(100));
                         continue;
                     };
@@ -1430,7 +1498,7 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                     }
                     let reader = BufReader::new(stream);
                     for line in reader.lines() {
-                        if stop_v.load(Ordering::Relaxed) {
+                        if stop_v.load(Ordering::Relaxed) || !inputs_v.screen_on() {
                             break;
                         }
                         let Ok(raw) = line else { break };
@@ -1456,7 +1524,7 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
     } else {
         std::env::var("JARVIS_AUDIO_DEVICE").unwrap_or_default()
     };
-    if !args.stdin_mode && let Some((bin, cmd_args)) = pick_audio_cmd(&audio_dev) {
+    if let Some((bin, cmd_args)) = pick_audio_cmd(&audio_dev) {
         let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<u8>>();
         let ev_stt = ev_tx.clone();
         let stt_cfg = args.stt.clone();
@@ -1496,11 +1564,20 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
         let speaking_a = user_speaking.clone();
         let vad_rms = args.vad_rms;
         let silence_limit = ((args.vad_silence_ms.max(120)) / 40) as u32;
+        let inputs_a = inputs.clone();
 
         thread::Builder::new()
             .name("jarvis-duplex-audio".into())
             .spawn(move || {
-                if let Ok(mut child) = Command::new(bin)
+              // The capture device is only open while the mic input is on; toggling it off closes
+              // the device (no OS recording indicator) and toggling it on re-calibrates.
+              while !stop_a.load(Ordering::Relaxed) {
+                if !inputs_a.mic_on() {
+                    speaking_a.store(false, Ordering::Relaxed);
+                    thread::sleep(Duration::from_millis(120));
+                    continue;
+                }
+                if let Ok(mut child) = Command::new(&bin)
                     .args(&cmd_args)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
@@ -1529,8 +1606,13 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                         fast_silence * 40,
                         long_silence * 40
                     );
-                    while !stop_a.load(Ordering::Relaxed) {
+                    while !stop_a.load(Ordering::Relaxed) && inputs_a.mic_on() {
                         if out.read_exact(&mut buf).is_err() {
+                            // Device vanished or access was denied: switch the input off visibly
+                            // instead of silently looping; the user can toggle it back on.
+                            eprintln!("[duplex/audio] capture stopped (device unavailable); mic input switched off");
+                            inputs_a.mic.store(false, Ordering::Relaxed);
+                            eprintln!("[duplex/inputs] mic=false screen={}", inputs_a.screen_on());
                             break;
                         }
                         stats_a.audio_chunks.fetch_add(1, Ordering::Relaxed);
@@ -1615,7 +1697,13 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                     }
                     let _ = child.kill();
                     let _ = child.wait();
+                    speaking_a.store(false, Ordering::Relaxed);
+                } else {
+                    eprintln!("[duplex/audio] cannot start microphone capture; mic input switched off");
+                    inputs_a.mic.store(false, Ordering::Relaxed);
+                    eprintln!("[duplex/inputs] mic=false screen={}", inputs_a.screen_on());
                 }
+              }
             })
             .map_err(|e| format!("audio thread spawn failed: {e}"))?;
     }
@@ -1624,6 +1712,7 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
     {
         let stop_s = stop.clone();
         let ev_s = ev_tx.clone();
+        let inputs_s = inputs.clone();
         thread::Builder::new()
             .name("jarvis-duplex-stdin".into())
             .spawn(move || {
@@ -1635,6 +1724,11 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                     let Ok(raw) = line else { break };
                     let trimmed = raw.trim();
                     if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some((mic, screen)) = crate::inputs::parse_control(trimmed) {
+                        inputs_s.set(mic, screen);
+                        eprintln!("[duplex/inputs] mic={} screen={}", inputs_s.mic_on(), inputs_s.screen_on());
                         continue;
                     }
                     if trimmed.eq_ignore_ascii_case("quit")
@@ -1679,6 +1773,7 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
     let mut recent_clicks: VecDeque<(i64, i64)> = VecDeque::with_capacity(6);
     let mut consecutive_click_only: usize = 0;
     let mut consecutive_loop_blocks: usize = 0;
+    let mut consecutive_brain_errors: usize = 0;
     let mut last_l0_cmds: Option<(Vec<String>, Instant)> = None;
     let mut pending_fragment: Option<(String, Instant)> = None;
     let mut pending_omni_audio: Option<String> = None;
@@ -1730,7 +1825,6 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                     eprintln!(
                         "[duplex/stop] physical mouse movement ({dist_px}px) stopped operation — reset to Listening"
                     );
-                    #[cfg(unix)]
                     send_stream_control(&stream_writer, "reset_kill");
                     cur_task.clear();
                     pending_steps.clear();
@@ -1759,7 +1853,6 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                     eprintln!(
                         "[duplex/stop] interrupt shortcut ({hotkey}) stopped operation — reset to Listening"
                     );
-                    #[cfg(unix)]
                     send_stream_control(&stream_writer, "reset_kill");
                     cur_task.clear();
                     pending_steps.clear();
@@ -1825,7 +1918,6 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                             })
                         );
                     }
-                    #[cfg(unix)]
                     send_stream_control(&stream_writer, "reset_kill");
                     state = if cur_task.is_empty() {
                         set_hud("LIVE", "Listening...");
@@ -1837,7 +1929,6 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                 }
                 Event::VoiceAudioOmni { wav_b64, duration_ms } => {
                     eprintln!("[duplex/omni] captured {duration_ms:.0} ms direct audio for omni brain");
-                    #[cfg(unix)]
                     send_stream_control(&stream_writer, "reset_kill");
                     pending_omni_audio = Some(wav_b64);
                     if cur_task.is_empty() {
@@ -1886,7 +1977,6 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                         text.clone(),
                         true,
                     );
-                    #[cfg(unix)]
                     send_stream_control(&stream_writer, "reset_kill");
 
                     if is_stop_word(&text) {
@@ -1933,6 +2023,7 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                             args.api_key.clone(),
                             args.system1.clone(),
                             ev_tx.clone(),
+                            inputs.clone(),
                         );
                         state = if cur_task.is_empty() {
                             SessionState::Idle
@@ -2108,7 +2199,6 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                 }
                 Event::StdinLine(line) => {
                     eprintln!("[duplex/steer] {line}");
-                    #[cfg(unix)]
                     send_stream_control(&stream_writer, "reset_kill");
                     if is_stop_word(&line) {
                         cur_task.clear();
@@ -2135,6 +2225,7 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                             args.api_key.clone(),
                             args.system1.clone(),
                             ev_tx.clone(),
+                            inputs.clone(),
                         );
                         continue;
                     }
@@ -2347,6 +2438,7 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
             api_key_opt,
         ) {
             Ok(vlm) => {
+                consecutive_brain_errors = 0;
                 run_sink.record_span(
                     "Brain (VLM)",
                     "brain-http",
@@ -2753,7 +2845,28 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                     eprintln!("[duplex/preempt] aborted in-flight VLM turn {turn}");
                 } else {
                     eprintln!("[duplex/vlm] error: {err}");
-                    thread::sleep(Duration::from_millis(400));
+                    consecutive_brain_errors += 1;
+                    if brain_error_is_fatal(&err) || consecutive_brain_errors >= MAX_BRAIN_ERRORS {
+                        // Retrying cannot fix a spend limit or a login problem, and a brain that
+                        // keeps failing burns calls forever (one session made ~270 failed calls).
+                        let why: String = err.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+                        eprintln!("[duplex/stop] brain unavailable, task stopped: {why}");
+                        cur_task.clear();
+                        pending_steps.clear();
+                        history.clear();
+                        pending_zoom = None;
+                        recent_clicks.clear();
+                        consecutive_loop_blocks = 0;
+                        consecutive_brain_errors = 0;
+                        task_running.store(false, Ordering::Relaxed);
+                        state = SessionState::Idle;
+                        set_hud("PAUSED", "Brain unavailable");
+                        run_sink.commit_live("brain_unavailable");
+                        run_sink.flush_if_pinned();
+                    } else {
+                        // Brief, growing pause between retries of a transient failure.
+                        thread::sleep(Duration::from_millis(400 * consecutive_brain_errors as u64));
+                    }
                 }
             }
         }
@@ -2804,7 +2917,7 @@ pub fn run_listen_once(vad_rms: u32, vad_silence_ms: u64, stt: &SlotConfig) -> R
     let silence_limit = ((vad_silence_ms.max(120)) / 40) as u32;
     let (bin, cmd_args) = pick_audio_cmd("")
         .ok_or_else(|| "no parecord/arecord/pw-record found for voice capture".to_string())?;
-    let mut child = Command::new(bin)
+    let mut child = Command::new(&bin)
         .args(&cmd_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -2878,6 +2991,20 @@ pub fn run_listen_once(vad_rms: u32, vad_silence_ms: u64, stt: &SlotConfig) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limit_and_login_errors_are_fatal_but_a_bad_reply_is_retried() {
+        // The kind of reply that was retried ~270 times in a live session.
+        assert!(brain_error_is_fatal("no JSON object in reply: You've hit your monthly spend limit \u{b7} your 5-hour limit resets soon"));
+        assert!(brain_error_is_fatal("HTTP error (HTTP/1.1 429): rate limit exceeded"));
+        assert!(brain_error_is_fatal("command exited 1: Not logged in \u{b7} Please run /login"));
+        assert!(brain_error_is_fatal("HTTP error 401 Unauthorized: invalid api key"));
+        // Transient problems get a few retries before the task is stopped.
+        assert!(!brain_error_is_fatal("no JSON object in reply: Sure, here is the screen"));
+        assert!(!brain_error_is_fatal("command timed out after 180s"));
+        assert!(!brain_error_is_fatal("curl: (28) Operation timed out"));
+        assert_eq!(MAX_BRAIN_ERRORS, 3);
+    }
 
     #[test]
     fn rms_computes_silence_and_tone() {

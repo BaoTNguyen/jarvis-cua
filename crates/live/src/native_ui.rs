@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -63,6 +63,16 @@ impl LaunchMode {
             Self::BackgroundXephyr => "Background (Xephyr)",
         }
     }
+}
+
+/// What the "Attach models" card shows. Filled by background threads (a scan or a model test can
+/// take seconds), read by the UI thread.
+#[derive(Default, Clone)]
+struct AttachView {
+    busy: bool,
+    scanned: bool,
+    cands: Vec<crate::attach::Candidate>,
+    msg: String,
 }
 
 struct ManagedSession {
@@ -148,13 +158,13 @@ fn draft_combo(d: &(bool, bool, bool, Vec<egui::Key>)) -> String {
 
 struct JarvisNativeApp {
     handles: Arc<UiHandles>,
+    attach: Arc<Mutex<AttachView>>,
     tab: ActiveTab,
     capturing_hotkey: bool,
     /// Keys accumulated while recording: (ctrl, alt, shift, keys in press order).
     hotkey_draft: (bool, bool, bool, Vec<egui::Key>),
     // In-app session launcher controls (no CLI flags needed!)
     launch_mode: LaunchMode,
-    use_mic: bool,
     enable_hud: bool,
     command_draft: String,
     session: Option<ManagedSession>,
@@ -176,10 +186,10 @@ impl JarvisNativeApp {
         let mut app = Self {
             handles,
             tab: opts.initial_tab,
+            attach: Arc::new(Mutex::new(AttachView::default())),
             capturing_hotkey: false,
             hotkey_draft: (false, false, false, Vec::new()),
             launch_mode: LaunchMode::LiveDesktop,
-            use_mic: true,
             enable_hud: true,
             command_draft: String::new(),
             session: None,
@@ -225,8 +235,9 @@ impl JarvisNativeApp {
                 cmd.arg("--background");
             }
         }
-        if !self.use_mic {
-            cmd.arg("--stdin");
+        // Both inputs start in their saved state and can be toggled live afterwards.
+        for (flag, on) in [("--mic", self.handles.inputs.mic_on()), ("--screen", self.handles.inputs.screen_on())] {
+            cmd.args([flag, if on { "on" } else { "off" }]);
         }
         if self.enable_hud && self.launch_mode != LaunchMode::BackgroundXephyr {
             cmd.arg("--hud");
@@ -249,6 +260,7 @@ impl JarvisNativeApp {
                 let stdin = child.stdin.take();
                 if let Some(stderr) = child.stderr.take() {
                     let st_arc = self.handles.state.clone();
+                    let inputs_log = self.handles.inputs.clone();
                     std::thread::Builder::new()
                         .name("jarvis-ui-session-log".into())
                         .spawn(move || {
@@ -279,6 +291,12 @@ impl JarvisNativeApp {
                                         s.push_log("STOP", rest.trim());
                                         s.current_task.clear();
                                         s.status = "LISTENING".into();
+                                    } else if let Some(rest) = trimmed.strip_prefix("[duplex/inputs]") {
+                                        // The session reports its real input state (e.g. it switched the
+                                        // mic off itself when the device disappeared).
+                                        let on = |k: &str| rest.split_whitespace().find_map(|t| t.strip_prefix(k)).map(|v| v == "true");
+                                        inputs_log.set(on("mic="), on("screen="));
+                                        s.push_log("SYS", trimmed);
                                     } else if trimmed.starts_with("[duplex/audio] env_benchmark:") {
                                         s.audio_status = trimmed
                                             .trim_start_matches("[duplex/audio] env_benchmark:")
@@ -305,7 +323,7 @@ impl JarvisNativeApp {
                     } else {
                         "LOCKED".into()
                     };
-                    s.audio_status = if self.use_mic {
+                    s.audio_status = if self.handles.inputs.mic_on() {
                         "Calibrating mic...".into()
                     } else {
                         "Typed / Stdin mode".into()
@@ -315,7 +333,7 @@ impl JarvisNativeApp {
                         format!(
                             "Started {} session ({}, HUD={})",
                             self.launch_mode.label(),
-                            if self.use_mic { "Mic" } else { "Typed" },
+                            if self.handles.inputs.mic_on() { "Mic" } else { "Typed" },
                             if self.enable_hud { "on" } else { "off" }
                         ),
                     );
@@ -450,7 +468,90 @@ impl JarvisNativeApp {
         if let Ok(st) = self.handles.state.lock() {
             cfg.controls.keep_log = st.keep_log;
         }
+        cfg.inputs.mic = self.handles.inputs.mic_on();
+        cfg.inputs.screen = self.handles.inputs.screen_on();
         let _ = save_config(&cfg, self.handles.config_path.as_deref());
+    }
+
+    fn attach_scan(&self, ctx: &egui::Context) {
+        {
+            let Ok(mut v) = self.attach.lock() else { return };
+            if v.busy {
+                return;
+            }
+            v.busy = true;
+            v.msg = "Scanning...".into();
+        }
+        let (view, ctx) = (self.attach.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let cands = crate::attach::discover();
+            if let Ok(mut v) = view.lock() {
+                v.msg = format!("{} found", cands.len());
+                v.cands = cands;
+                v.scanned = true;
+                v.busy = false;
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// `test` runs a real request and saves nothing; otherwise the model is saved into the slot.
+    fn attach_act(&self, ctx: &egui::Context, slot: crate::attach::Slot, id: String, test: bool) {
+        {
+            let Ok(mut v) = self.attach.lock() else { return };
+            if v.busy {
+                return;
+            }
+            v.busy = true;
+            v.msg = if test { format!("Testing {}...", slot.name()) } else { "Saving...".into() };
+        }
+        let (view, ctx, path, state) = (self.attach.clone(), ctx.clone(), self.handles.config_path.clone(), self.handles.state.clone());
+        std::thread::spawn(move || {
+            let msg = if test {
+                match crate::attach::test_candidate(path.as_deref(), slot, &id) {
+                    Ok(m) => format!("[OK] {}: {m}", slot.name()),
+                    Err(e) => format!("[FAIL] {}: {e}", slot.name()),
+                }
+            } else {
+                match crate::attach::use_candidate(path.as_deref(), slot, &id) {
+                    Ok(m) => {
+                        if let Ok(mut s) = state.lock() {
+                            s.push_log("SYS", format!("Attached: {m} (applies next session)"));
+                        }
+                        format!("Saved: {m} (applies next session)")
+                    }
+                    Err(e) => e,
+                }
+            };
+            if let Ok(mut v) = view.lock() {
+                v.msg = msg;
+                v.busy = false;
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// Flips the mic and/or screen input: updates the shared switches, saves them, and tells a
+    /// running session over its stdin so the change applies immediately (no restart).
+    fn set_inputs(&mut self, mic: Option<bool>, screen: Option<bool>) {
+        self.handles.inputs.set(mic, screen);
+        if let Ok(mut st) = self.handles.state.lock() {
+            let f = |b: bool| if b { "ON" } else { "OFF" };
+            if let Some(m) = mic {
+                st.push_log("SYS", format!("Hands-free voice {}", f(m)));
+                st.audio_status = if m { "Listening (hands-free)".into() } else { "Mic off".into() };
+            }
+            if let Some(v) = screen {
+                st.push_log("SYS", format!("Screen input {}", f(v)));
+            }
+        }
+        self.persist_controls();
+        if let Some(ref mut sess) = self.session
+            && let Some(ref mut stdin) = sess.stdin
+        {
+            let _ = writeln!(stdin, "{}", crate::inputs::control_line(mic, screen));
+            let _ = stdin.flush();
+        }
     }
 
     /// Shortcut-recorder semantics: hold any combination, it's saved when everything is released.
@@ -698,7 +799,6 @@ impl JarvisNativeApp {
                             }
                         }
                         ui.add_space(8.0);
-                        ui.checkbox(&mut self.use_mic, "Mic Voice");
                         ui.checkbox(&mut self.enable_hud, "HUD");
                     });
                 });
@@ -830,6 +930,106 @@ impl JarvisNativeApp {
                     );
                 });
             });
+
+            ui.add_space(10.0);
+
+            // Inputs: the only two sensors Jarvis has, switchable while a session runs.
+            card_frame().show(ui, |ui| {
+                ui.label(RichText::new("INPUTS").size(10.5).strong().color(TEXT_MUTED));
+                ui.add_space(6.0);
+                let (mic_now, screen_now) = (self.handles.inputs.mic_on(), self.handles.inputs.screen_on());
+                let mut want: (Option<bool>, Option<bool>) = (None, None);
+                for (title, sub_on, sub_off, now, is_mic) in [
+                    ("Hands-free voice", "Listening on the microphone. Just speak.", "Microphone is closed. Type commands instead.", mic_now, true),
+                    ("Screen", "Jarvis can see the screen.", "No model can see the screen.", screen_now, false),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(format!("{title}: {}", if now { "on" } else { "off" })).size(13.0).strong().color(TEXT_MAIN));
+                            ui.label(RichText::new(if now { sub_on } else { sub_off }).size(11.0).color(TEXT_MUTED));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            let mut v = now;
+                            if toggle_switch(ui, &mut v).changed() {
+                                if is_mic {
+                                    want.0 = Some(v);
+                                } else {
+                                    want.1 = Some(v);
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+                if want.0.is_some() || want.1.is_some() {
+                    self.set_inputs(want.0, want.1);
+                }
+            });
+
+            ui.add_space(10.0);
+
+            // Attach models: plug anything already running into a slot.
+            {
+                let view = self.attach.lock().map(|v| v.clone()).unwrap_or_default();
+                let ctx = ui.ctx().clone();
+                let mut act: Option<(crate::attach::Slot, String, bool)> = None;
+                let mut scan = false;
+                card_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("ATTACH MODELS").size(10.5).strong().color(TEXT_MUTED));
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            let label = if view.busy { "Working..." } else if view.scanned { "Rescan" } else { "Scan" };
+                            if ui.add_enabled(!view.busy, egui::Button::new(RichText::new(label).size(11.5).strong())).clicked() {
+                                scan = true;
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new("Finds models and agents already running here. Changes apply when a session starts.")
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                    for c in &view.cands {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(&c.label).size(12.5).strong().color(TEXT_MAIN));
+                        let caps = [format!("{} · vision {}", c.source, c.to_json()["vision"].as_str().unwrap_or("?")), c.note.clone()]
+                            .into_iter()
+                            .filter(|t| !t.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        ui.label(RichText::new(caps).size(10.5).color(TEXT_MUTED));
+                        ui.horizontal_wrapped(|ui| {
+                            for slot in crate::attach::Slot::ALL {
+                                let fit = crate::attach::fits(slot, c);
+                                let name = match slot {
+                                    crate::attach::Slot::Brain => "Brain",
+                                    crate::attach::Slot::Stt => "STT",
+                                    crate::attach::Slot::System1 => "System 1",
+                                    crate::attach::Slot::Grounder => "Grounder",
+                                };
+                                let ok = fit.is_ok() && !view.busy;
+                                let why = fit.err().unwrap_or_else(|| "Saves it into this slot".into());
+                                if ui.add_enabled(ok, egui::Button::new(RichText::new(format!("Use as {name}")).size(11.0))).on_hover_text(&why).on_disabled_hover_text(&why).clicked() {
+                                    act = Some((slot, c.id.clone(), false));
+                                }
+                                if ui.add_enabled(ok, egui::Button::new(RichText::new("Test").size(11.0))).on_hover_text("Runs a real request, saves nothing").on_disabled_hover_text(&why).clicked() {
+                                    act = Some((slot, c.id.clone(), true));
+                                }
+                                ui.add_space(6.0);
+                            }
+                        });
+                    }
+                    if !view.msg.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(&view.msg).size(11.0).color(TEXT_MAIN));
+                    }
+                });
+                if scan {
+                    self.attach_scan(&ctx);
+                } else if let Some((slot, id, test)) = act {
+                    self.attach_act(&ctx, slot, id, test);
+                }
+            }
 
             ui.add_space(10.0);
 

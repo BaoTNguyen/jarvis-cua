@@ -18,6 +18,10 @@ image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+# WASAPI (Windows) / CoreAudio (macOS). Linux keeps parecord/arecord/pw-record: no ALSA headers needed.
+cpal = "0.15"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.31", default-features = false, features = ["x11", "wayland"] }
 x11rb = { version = "0.13", features = ["shape"] }

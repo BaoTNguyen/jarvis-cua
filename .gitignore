@@ -1,3 +1,6 @@
 /target
 /runs
 __pycache__/
+
+# Local, per-machine MCP client registrations (contain absolute paths on the developer machine)
+.agents/mcp_config.json

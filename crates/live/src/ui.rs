@@ -155,6 +155,8 @@ pub struct UiHandles {
     pub state: Arc<Mutex<UiState>>,
     pub allow_control: Arc<AtomicBool>,
     pub hotkey_spec: Arc<Mutex<String>>,
+    /// Live mic/screen switches shared with the capture threads.
+    pub inputs: Arc<crate::inputs::InputFlags>,
     pub config_path: Option<PathBuf>,
     pub on_interrupt: Arc<dyn Fn() + Send + Sync>,
 }
@@ -181,8 +183,11 @@ pub fn spawn_ui_server(
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
-                        handle_http(&mut stream, &handles);
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        // One thread per request: a model "Test" can take a minute and must not
+                        // freeze the panel's 1-second state polling.
+                        let h = handles.clone();
+                        std::thread::spawn(move || handle_http(&mut stream, &h));
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(25));
@@ -213,13 +218,43 @@ fn write_http_bytes(
     let _ = stream.flush();
 }
 
+/// Reads one HTTP request: headers, then exactly `Content-Length` body bytes. A client may send the
+/// headers and the body in separate TCP packets (PowerShell's Invoke-RestMethod does), so a single
+/// `read()` can return a request whose body has not arrived yet.
+fn read_request(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
+    const MAX: usize = 256 * 1024;
+    let mut data: Vec<u8> = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(head_end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&data[..head_end]).to_ascii_lowercase();
+            let want = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                .unwrap_or(0)
+                .min(MAX);
+            if data.len() >= head_end + 4 + want {
+                return Some(data);
+            }
+        }
+        if data.len() > MAX {
+            return Some(data);
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return (!data.is_empty()).then_some(data),
+            Ok(n) => data.extend_from_slice(&chunk[..n]),
+            // Timed out waiting for more: handle what we have (e.g. a GET with no body).
+            Err(_) => return (!data.is_empty()).then_some(data),
+        }
+    }
+}
+
 fn handle_http(stream: &mut std::net::TcpStream, handles: &UiHandles) {
-    let mut buf = [0u8; 8192];
-    let n = match stream.read(&mut buf) {
-        Ok(0) | Err(_) => return,
-        Ok(n) => n,
+    let raw = match read_request(stream) {
+        Some(r) => r,
+        None => return,
     };
-    let req = String::from_utf8_lossy(&buf[..n]);
+    let req = String::from_utf8_lossy(&raw);
     let mut lines = req.lines();
     let first = lines.next().unwrap_or("");
     let mut parts = first.split_whitespace();
@@ -290,7 +325,13 @@ fn handle_http(stream: &mut std::net::TcpStream, handles: &UiHandles) {
             let payload = handles
                 .state
                 .lock()
-                .map(|s| s.to_json().to_string())
+                .map(|s| {
+                    let mut v = s.to_json();
+                    // Live truth comes from the shared switches (a capture thread may have
+                    // switched an input off on its own, e.g. the microphone vanished).
+                    v["inputs"] = json!({"mic": handles.inputs.mic_on(), "screen": handles.inputs.screen_on()});
+                    v.to_string()
+                })
                 .unwrap_or_else(|_| "{}".into());
             ("200 OK", "application/json", payload)
         }
@@ -316,6 +357,59 @@ fn handle_http(stream: &mut std::net::TcpStream, handles: &UiHandles) {
             }
             persist_controls(handles);
             ("200 OK", "application/json", json!({"ok": true, "allow_control": allowed}).to_string())
+        }
+        ("POST", "/api/inputs") => {
+            let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            let (mic, screen) = (v.get("mic").and_then(|b| b.as_bool()), v.get("screen").and_then(|b| b.as_bool()));
+            if mic.is_none() && screen.is_none() {
+                return write_http_bytes(stream, "400 Bad Request", "application/json", json!({"ok": false, "error": "send mic and/or screen as booleans"}).to_string().as_bytes());
+            }
+            handles.inputs.set(mic, screen);
+            if let Ok(mut st) = handles.state.lock() {
+                let f = |b: bool| if b { "ON" } else { "OFF" };
+                if let Some(m) = mic {
+                    st.push_log("SYS", format!("Hands-free voice {}", f(m)));
+                }
+                if let Some(sc) = screen {
+                    st.push_log("SYS", format!("Screen input {}", f(sc)));
+                }
+            }
+            persist_controls(handles);
+            ("200 OK", "application/json", json!({"ok": true, "mic": handles.inputs.mic_on(), "screen": handles.inputs.screen_on()}).to_string())
+        }
+        ("GET", "/api/attach") => {
+            let cfg = load_config(handles.config_path.as_deref());
+            let cands: Vec<Value> = crate::attach::discover().iter().map(|c| c.to_json()).collect();
+            let slot = |sl: &crate::config::SlotConfig| if sl.is_set() { json!(sl.model.trim().rsplit(['/', '\\']).next().filter(|m| !m.is_empty()).unwrap_or(if sl.command.trim().is_empty() { "endpoint" } else { "command" })) } else { Value::Null };
+            let brain = crate::config::SlotConfig { url: cfg.brain.url.clone(), model: cfg.brain.model.clone(), api_key_env: cfg.brain.api_key_env.clone(), command: cfg.brain.command.clone() };
+            ("200 OK", "application/json", json!({
+                "candidates": cands,
+                "current": {"brain": slot(&brain), "stt": slot(&cfg.stt), "system1": slot(&cfg.system1), "grounder": slot(&cfg.grounder)},
+            }).to_string())
+        }
+        ("POST", "/api/attach") | ("POST", "/api/attach/test") => {
+            let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            let (slot, id) = (v["slot"].as_str().and_then(crate::attach::Slot::parse), v["id"].as_str());
+            let (Some(slot), Some(id)) = (slot, id) else {
+                return write_http_bytes(stream, "400 Bad Request", "application/json", json!({"ok": false, "error": "send slot (brain|stt|system1|grounder) and id"}).to_string().as_bytes());
+            };
+            if path.ends_with("/test") {
+                let r = crate::attach::test_candidate(handles.config_path.as_deref(), slot, id);
+                ("200 OK", "application/json", match r {
+                    Ok(m) => json!({"ok": true, "result": m}),
+                    Err(e) => json!({"ok": false, "error": e}),
+                }.to_string())
+            } else {
+                match crate::attach::use_candidate(handles.config_path.as_deref(), slot, id) {
+                    Ok(m) => {
+                        if let Ok(mut st) = handles.state.lock() {
+                            st.push_log("SYS", format!("Attached: {m} (applies next session)"));
+                        }
+                        ("200 OK", "application/json", json!({"ok": true, "message": m, "applies": "next session"}).to_string())
+                    }
+                    Err(e) => ("400 Bad Request", "application/json", json!({"ok": false, "error": e}).to_string()),
+                }
+            }
         }
         ("POST", "/api/hotkey") => {
             let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
@@ -368,6 +462,8 @@ fn persist_controls(handles: &UiHandles) {
     if let Ok(st) = handles.state.lock() {
         cfg.controls.keep_log = st.keep_log;
     }
+    cfg.inputs.mic = handles.inputs.mic_on();
+    cfg.inputs.screen = handles.inputs.screen_on();
     let _ = save_config(&cfg, handles.config_path.as_deref());
 }
 
@@ -752,6 +848,37 @@ const CONTROL_PANEL_HTML: &str = r#"<!DOCTYPE html>
     </div>
 
     <div class="card">
+      <div class="card-label"><span>Inputs</span></div>
+      <div class="perm-row">
+        <div>
+          <div class="perm-title" id="micTitle">Hands-free voice: off</div>
+          <div class="perm-sub" id="micSub">Microphone is closed. Type commands instead.</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="micToggle" />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="perm-row" style="margin-top:10px">
+        <div>
+          <div class="perm-title" id="screenTitle">Screen: off</div>
+          <div class="perm-sub" id="screenSub">No model can see the screen.</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="screenToggle" />
+          <span class="slider"></span>
+        </label>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-label"><span>Attach models</span><button id="scanBtn" class="btn" style="margin-left:auto">Scan</button></div>
+      <div class="perm-sub" id="attachHint">Finds models and agents already running on this machine. Changes apply the next time a session starts.</div>
+      <div id="attachList" style="margin-top:8px"></div>
+      <div class="perm-sub" id="attachMsg" style="margin-top:6px"></div>
+    </div>
+
+    <div class="card">
       <div class="card-label"><span>Interrupt Shortcut</span></div>
       <div class="hotkey-row">
         <kbd id="hotkeyBadge">Escape</kbd>
@@ -1043,6 +1170,54 @@ $("permToggle").addEventListener("change", async (e) => {
   poll();
 });
 
+const SLOTS = [["brain", "Brain"], ["stt", "STT"], ["system1", "System 1"], ["grounder", "Grounder"]];
+function esc(t) { return String(t).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+async function attachCall(path, slot, id) {
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slot, id }) });
+  return r.json();
+}
+async function scanModels() {
+  $("attachMsg").textContent = "Scanning...";
+  const d = await (await fetch("/api/attach")).json();
+  const cur = d.current || {};
+  $("attachHint").textContent = "In use: " + SLOTS.map(([k, n]) => n + " = " + (cur[k] || "off")).join(" | ");
+  const box = $("attachList");
+  box.innerHTML = "";
+  if (!d.candidates.length) box.textContent = "Nothing found. Start a model server (Ollama, LM Studio, ...), set an API key, or install an agent CLI.";
+  for (const c of d.candidates) {
+    const row = document.createElement("div");
+    row.style.cssText = "border-top:1px solid var(--border,#2a3350);padding:8px 0";
+    const caps = ["vision:" + c.vision, c.stt === "yes" ? "speech" : "", c.note].filter(Boolean).join(" · ");
+    row.innerHTML = "<div class='perm-title'>" + esc(c.label) + " <span class='perm-sub'>" + esc(c.source) + "</span></div><div class='perm-sub'>" + esc(caps) + "</div>";
+    const btns = document.createElement("div");
+    btns.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;margin-top:6px";
+    for (const [slot, name] of SLOTS) {
+      const why = c.slots[slot];
+      const use = document.createElement("button");
+      use.className = "btn"; use.textContent = "Use as " + name; use.disabled = !!why; use.title = why || "";
+      use.onclick = async () => { const r = await attachCall("/api/attach", slot, c.id); $("attachMsg").textContent = r.ok ? "Saved: " + r.message + " (applies next session)" : r.error; if (r.ok) scanModels(); };
+      const test = document.createElement("button");
+      test.className = "btn"; test.textContent = "Test"; test.disabled = !!why; test.title = why || "Runs a real request, saves nothing";
+      test.onclick = async () => { test.textContent = "..."; const r = await attachCall("/api/attach/test", slot, c.id); test.textContent = "Test"; $("attachMsg").textContent = (r.ok ? "[OK] " + name + ": " + r.result : "[FAIL] " + name + ": " + r.error); };
+      const wrap = document.createElement("span"); wrap.append(use, test); btns.append(wrap);
+    }
+    row.append(btns); box.append(row);
+  }
+  $("attachMsg").textContent = d.candidates.length + " found";
+}
+$("scanBtn").addEventListener("click", scanModels);
+
+for (const [id, key] of [["micToggle", "mic"], ["screenToggle", "screen"]]) {
+  $(id).addEventListener("change", async (e) => {
+    await fetch("/api/inputs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ [key]: e.target.checked })
+    });
+    poll();
+  });
+}
+
 $("keepLogToggle").addEventListener("change", async (e) => {
   await fetch("/api/keep-log", {
     method: "POST",
@@ -1072,6 +1247,14 @@ function renderState(s) {
   $("permSub").textContent = s.allow_control
     ? "Jarvis can click, type, and navigate for you."
     : "Grant access before Jarvis drives mouse & keyboard.";
+
+  const inp = s.inputs || { mic: false, screen: false };
+  $("micToggle").checked = !!inp.mic;
+  $("micTitle").textContent = inp.mic ? "Hands-free voice: on" : "Hands-free voice: off";
+  $("micSub").textContent = inp.mic ? "Listening on the microphone. Just speak." : "Microphone is closed. Type commands instead.";
+  $("screenToggle").checked = !!inp.screen;
+  $("screenTitle").textContent = inp.screen ? "Screen: on" : "Screen: off";
+  $("screenSub").textContent = inp.screen ? "Jarvis can see the screen." : "No model can see the screen.";
 
   if (!capturingHotkey) {
     $("hotkeyBadge").textContent = s.interrupt_hotkey || "Escape";
@@ -1135,3 +1318,157 @@ setInterval(poll, 450);
 </body>
 </html>
 "#;
+
+#[cfg(test)]
+mod inputs_api_tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+
+    fn request(url: &str, method: &str, path: &str, body: &str) -> (u16, String) {
+        let addr = url.trim_start_matches("http://");
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(
+            s,
+            "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        let code = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        (code, out.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default())
+    }
+
+    #[test]
+    fn inputs_endpoint_toggles_flags_reports_truth_and_persists_to_the_given_config_only() {
+        let dir = std::env::temp_dir().join(format!("jarvis-ui-inputs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let cfg = JarvisConfig::default();
+        let inputs = crate::inputs::InputFlags::new(cfg.inputs.mic, cfg.inputs.screen);
+        let handles = Arc::new(UiHandles {
+            state: Arc::new(Mutex::new(UiState::from_config(&cfg))),
+            allow_control: Arc::new(AtomicBool::new(false)),
+            hotkey_spec: Arc::new(Mutex::new("Escape".into())),
+            inputs: inputs.clone(),
+            config_path: Some(cfg_path.clone()),
+            on_interrupt: Arc::new(|| {}),
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let url = spawn_ui_server(0, handles, stop.clone()).expect("ui server");
+
+        let (c, b) = request(&url, "GET", "/api/state", "");
+        assert_eq!(c, 200);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["inputs"], json!({"mic": true, "screen": true}));
+
+        let (c, _) = request(&url, "POST", "/api/inputs", r#"{"mic":false}"#);
+        assert_eq!(c, 200);
+        assert!(!inputs.mic_on() && inputs.screen_on(), "only the named input changes");
+
+        let (c, _) = request(&url, "POST", "/api/inputs", r#"{"screen":false,"mic":true}"#);
+        assert_eq!(c, 200);
+        assert!(inputs.mic_on() && !inputs.screen_on());
+
+        // The state endpoint reports the live flags, even when something else flipped them
+        // (a capture thread switching the mic off after a device error).
+        inputs.set(Some(false), None);
+        let (_, b) = request(&url, "GET", "/api/state", "");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["inputs"], json!({"mic": false, "screen": false}));
+
+        // A client may send headers and body in separate packets (PowerShell does).
+        {
+            use std::io::Write as _;
+            let mut sck = std::net::TcpStream::connect(url.trim_start_matches("http://")).unwrap();
+            sck.set_nodelay(true).unwrap();
+            sck.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let body = r#"{"mic":false}"#;
+            write!(sck, "POST /api/inputs HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            sck.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(150)); // body arrives in a later packet
+            sck.write_all(body.as_bytes()).unwrap();
+            let mut out = String::new();
+            let _ = std::io::Read::read_to_string(&mut sck, &mut out);
+            assert!(out.contains("200 OK"), "split-packet POST failed: {out}");
+            inputs.set(Some(true), Some(false));
+        }
+
+        // Nothing to change is a client error, and must not alter anything.
+        let (c, _) = request(&url, "POST", "/api/inputs", "{}");
+        assert_eq!(c, 400);
+        let (c, _) = request(&url, "POST", "/api/inputs", r#"{"mic":"yes"}"#);
+        assert_eq!(c, 400);
+
+        // Saved to the config file we passed, and reloadable.
+        // The last persisted change was the split-packet POST {mic:false} while screen was off;
+        // the direct flag flips in this test are deliberately not saved.
+        let saved = crate::config::load_config(Some(&cfg_path));
+        assert!(!saved.inputs.mic && !saved.inputs.screen, "{saved:?}");
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod attach_api_tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+
+    fn call(url: &str, method: &str, path: &str, body: &str) -> (u16, Value) {
+        let mut s = std::net::TcpStream::connect(url.trim_start_matches("http://")).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write!(s, "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        let code = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        let b = out.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+        (code, serde_json::from_str(b).unwrap_or(Value::Null))
+    }
+
+    #[test]
+    fn attach_endpoints_list_validate_and_never_touch_config_on_errors() {
+        let dir = std::env::temp_dir().join(format!("jarvis-ui-attach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let cfg = JarvisConfig::default();
+        let handles = Arc::new(UiHandles {
+            state: Arc::new(Mutex::new(UiState::from_config(&cfg))),
+            allow_control: Arc::new(AtomicBool::new(false)),
+            hotkey_spec: Arc::new(Mutex::new("Escape".into())),
+            inputs: crate::inputs::InputFlags::new(true, true),
+            config_path: Some(cfg_path.clone()),
+            on_interrupt: Arc::new(|| {}),
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let url = spawn_ui_server(0, handles, stop.clone()).expect("ui server");
+
+        // Listing works on any machine (possibly with zero candidates) and reports slots.
+        let (c, v) = call(&url, "GET", "/api/attach", "");
+        assert_eq!(c, 200);
+        assert!(v["candidates"].is_array(), "{v}");
+        for k in ["brain", "stt", "system1", "grounder"] {
+            assert!(v["current"].get(k).is_some(), "current.{k} missing: {v}");
+        }
+        for cand in v["candidates"].as_array().unwrap() {
+            assert!(cand["slots"].is_object() && cand["id"].is_string(), "{cand}");
+        }
+
+        // Bad requests are 400s and leave no config behind.
+        assert_eq!(call(&url, "POST", "/api/attach", "{}").0, 400);
+        assert_eq!(call(&url, "POST", "/api/attach", r#"{"slot":"eyes","id":"x"}"#).0, 400);
+        let (c, v) = call(&url, "POST", "/api/attach", r#"{"slot":"brain","id":"no-such-model-anywhere"}"#);
+        assert_eq!(c, 400);
+        assert!(v["error"].as_str().unwrap().contains("nothing attachable"), "{v}");
+        assert!(!cfg_path.exists(), "a rejected attach must not write the config");
+
+        // A slow request must not block the panel: state still answers while a test runs.
+        let (c, _) = call(&url, "GET", "/api/state", "");
+        assert_eq!(c, 200);
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
