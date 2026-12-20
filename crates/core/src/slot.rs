@@ -247,7 +247,10 @@ pub fn chat_json(
         let img = img_dir.as_ref().map(|d| d.join("screen.jpg"));
         let mut prompt = format!("{system}\n\n{user}");
         if let Some(p) = &img {
-            prompt.push_str(&format!("\n\nScreenshot (JPEG file): {}", p.display()));
+            prompt.push_str(&format!(
+                "\n\nScreenshot (JPEG file): {}\nOpen this file with your file-reading tool BEFORE answering; do not answer from the text above alone.",
+                p.display()
+            ));
         }
         let mut subs: Vec<(&str, &Path)> = Vec::new();
         if let (Some(f), Some(d)) = (img.as_deref(), img_dir.as_deref()) {
@@ -360,6 +363,24 @@ mod tests {
     }
 
     #[test]
+    fn command_prompt_tells_the_model_to_open_the_screenshot_file_first() {
+        // The echo command prints the prompt it receives on stdin, so we can inspect it.
+        #[cfg(windows)]
+        let cmd = "more";
+        #[cfg(not(windows))]
+        let cmd = "cat";
+        let out = chat_json_text_for_test(cmd, b"\xff\xd8x\xff\xd9");
+        assert!(out.contains("Screenshot (JPEG file):") && out.contains("screen.jpg"), "{out}");
+        assert!(out.contains("BEFORE answering"), "{out}");
+    }
+
+    /// Calls `chat_json` with a command that echoes its stdin, and returns the echoed prompt.
+    fn chat_json_text_for_test(cmd: &str, jpeg: &[u8]) -> String {
+        let err = chat_json(cmd, "", None, "SYS", "USER", Some(jpeg), None, 64, 10, None).unwrap_err();
+        err // the echoed text is not JSON, so it comes back inside the extraction error
+    }
+
+    #[test]
     fn image_dir_is_a_private_folder_holding_only_the_screenshot_and_is_cleaned_up() {
         // The command prints what is inside {image_dir} and whether {image} is inside it.
         #[cfg(windows)]
@@ -370,12 +391,23 @@ mod tests {
         let v = chat_json_raw_for_test(cmd, &jpeg);
         let listing = v.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>();
         assert_eq!(listing, ["screen.jpg", "FILE-OK"], "folder must hold exactly the screenshot: {v:?}");
-        let leftovers = std::fs::read_dir(std::env::temp_dir())
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with(&format!("jarvis-slot-{}-", std::process::id())))
-            .count();
-        assert_eq!(leftovers, 0, "per-call image folders must be removed afterwards");
+    }
+
+    #[test]
+    fn chat_json_removes_its_private_image_folder_after_every_call() {
+        // The command echoes its own {image_dir}; that exact folder must be gone afterwards.
+        #[cfg(windows)]
+        let cmd = "echo DIR={image_dir}";
+        #[cfg(not(windows))]
+        let cmd = "echo DIR={image_dir}";
+        let msg = chat_json(cmd, "", None, "S", "U", Some(&[0xFF, 0xD8, 1, 0xFF, 0xD9]), None, 64, 10, None).unwrap_err();
+        let dir = msg
+            .split("DIR=")
+            .nth(1)
+            .map(|t| t.split_whitespace().next().unwrap_or("").trim_matches(['"', '\'']).to_string())
+            .expect("the command echoed its folder");
+        assert!(dir.contains("jarvis-slot-"), "{msg}");
+        assert!(!std::path::Path::new(&dir).exists(), "private folder {dir} was left behind");
     }
 
     /// Runs `cmd` through the same substitution path `chat_json` uses and returns its stdout.

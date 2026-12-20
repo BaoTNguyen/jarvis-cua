@@ -34,11 +34,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SPACE, VK_TAB, VK_UP, VK_XBUTTON1, VK_XBUTTON2, VkKeyScanW, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC_EX,
     MapVirtualKeyW,
 };
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
     GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    BringWindowToTop, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, SetProcessDPIAware,
     ShowWindow, WS_EX_TOOLWINDOW,
 };
@@ -592,18 +593,50 @@ impl WinInput {
             .into_iter()
             .find(|w| w.title.to_lowercase().contains(&q))
             .ok_or_else(|| format!("no visible window title contains '{query}'"))?;
-        // SAFETY: hwnd came from EnumWindows moments ago. A tap of Alt lets SetForegroundWindow
-        // succeed despite the foreground lock.
-        unsafe {
-            let _ = send(&[key_event(VK_MENU.0, false, true), key_event(VK_MENU.0, false, false)]);
-            if IsIconic(w.hwnd).as_bool() {
-                let _ = ShowWindow(w.hwnd, SW_RESTORE);
-            }
-            if !SetForegroundWindow(w.hwnd).as_bool() {
-                return Err(format!("Windows refused to focus '{}'", w.title));
-            }
+        if focus_hwnd(w.hwnd) {
+            Ok(())
+        } else {
+            Err(format!("Windows refused to focus '{}'", w.title))
         }
-        Ok(())
+    }
+}
+
+/// Brings `hwnd` to the foreground WITHOUT injecting any keystroke. (The old workaround for the
+/// foreground lock tapped Alt; with a real scan code Chromium reads a bare Alt as "open the menu",
+/// and the next arrow keys then navigated Brave's menu instead of the page.)
+///
+/// Order: plain `SetForegroundWindow`; then share the current foreground thread's input queue,
+/// which is what the lock actually checks; last, a tap of F24 (an unassigned key no application
+/// reacts to). Success means the window really is in front afterwards.
+fn focus_hwnd(hwnd: HWND) -> bool {
+    let in_front = || unsafe { GetForegroundWindow() } == hwnd;
+    // SAFETY: handles come from EnumWindows; each attach is paired with a detach.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        if in_front() {
+            return true;
+        }
+        let _ = SetForegroundWindow(hwnd);
+        if in_front() {
+            return true;
+        }
+        let fg = GetForegroundWindow();
+        let fg_tid = GetWindowThreadProcessId(fg, None);
+        let me = GetCurrentThreadId();
+        if fg_tid != 0 && fg_tid != me && AttachThreadInput(me, fg_tid, true).as_bool() {
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = AttachThreadInput(me, fg_tid, false);
+        }
+        if in_front() {
+            return true;
+        }
+        let _ = send(&[key_input(0x87, 0, KEYBD_EVENT_FLAGS(0)), key_input(0x87, 0, KEYEVENTF_KEYUP)]); // F24
+        let _ = SetForegroundWindow(hwnd);
+        thread::sleep(Duration::from_millis(60));
+        in_front()
     }
 }
 
@@ -840,6 +873,79 @@ mod tests {
         assert!(err.starts_with("USER_TAKEOVER:") && err.contains("switched windows"), "{err}");
         // Reported once: the next command goes through (empty batch: nothing is sent).
         assert!(input.post(&[], Mode::Drive, None).is_ok());
+    }
+
+    /// Regression: `focus` used to tap Alt to beat the foreground lock. With a real scan code that
+    /// opens Chromium's menu, and the agent's next arrow keys then navigated the menu. A low-level
+    /// keyboard hook records every key event while `focus` runs; none may be Alt.
+    #[test]
+    fn focusing_a_window_never_injects_an_alt_key() {
+        use std::sync::Mutex;
+        use windows::Win32::Foundation::{LRESULT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CallNextHookEx, GetMessageW, KBDLLHOOKSTRUCT, MSG, PostMessageW, PostThreadMessageW, SetWindowsHookExW,
+            UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_CLOSE, WM_QUIT,
+        };
+        if std::env::var("JARVIS_LIVE_INPUT").as_deref() != Ok("1") {
+            eprintln!("JARVIS_LIVE_INPUT!=1: focus/Alt test skipped (it briefly opens two system dialogs)");
+            return;
+        }
+        static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if code >= 0 {
+                // SAFETY: for WH_KEYBOARD_LL, lParam points at a KBDLLHOOKSTRUCT.
+                let k = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
+                if let Ok(mut v) = SEEN.lock() {
+                    v.push(k.vkCode);
+                }
+            }
+            // SAFETY: standard hook chaining.
+            unsafe { CallNextHookEx(None, code, w, l) }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hook_thread = std::thread::spawn(move || unsafe {
+            let h = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0).expect("install hook");
+            tx.send(GetCurrentThreadId()).unwrap();
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+            let _ = UnhookWindowsHookEx(h);
+        });
+        let tid = rx.recv().unwrap();
+
+        let input = WinInput::connect().expect("interactive desktop");
+        // Positive control: a harmless injected key must be visible to the hook.
+        send(&[key_input(0x87, 0, KEYBD_EVENT_FLAGS(0)), key_input(0x87, 0, KEYEVENTF_KEYUP)]).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(SEEN.lock().unwrap().contains(&0x87), "hook must see injected keys, or this test proves nothing");
+        SEEN.lock().unwrap().clear();
+
+        open_target("winver").unwrap();
+        open_target("charmap").unwrap();
+        std::thread::sleep(Duration::from_millis(2500));
+        for _ in 0..3 {
+            input.focus_window("About Windows").expect("focus winver");
+            assert!(list_windows().iter().any(|w| w.active && w.title.contains("About Windows")), "winver must be in front");
+            input.focus_window("Character Map").expect("focus charmap");
+            assert!(list_windows().iter().any(|w| w.active && w.title.contains("Character Map")), "charmap must be in front");
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let seen = SEEN.lock().unwrap().clone();
+
+        for w in list_windows() {
+            if w.title.contains("About Windows") || w.title.contains("Character Map") {
+                unsafe {
+                    let _ = PostMessageW(Some(w.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        let _ = hook_thread.join();
+        assert!(
+            !seen.iter().any(|vk| matches!(*vk, 0x12 | 0xA4 | 0xA5)),
+            "focus injected an Alt key (vk codes seen: {seen:x?})"
+        );
     }
 
     #[test]
