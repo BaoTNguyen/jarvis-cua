@@ -2994,7 +2994,7 @@ mod tests {
 
     #[test]
     fn limit_and_login_errors_are_fatal_but_a_bad_reply_is_retried() {
-        // The exact reply that was retried ~270 times in a live session.
+        // The kind of reply that was retried ~270 times in a live session.
         assert!(brain_error_is_fatal("no JSON object in reply: You've hit your monthly spend limit \u{b7} your 5-hour limit resets soon"));
         assert!(brain_error_is_fatal("HTTP error (HTTP/1.1 429): rate limit exceeded"));
         assert!(brain_error_is_fatal("command exited 1: Not logged in \u{b7} Please run /login"));
