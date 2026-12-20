@@ -1056,6 +1056,34 @@ fn send_stream_control(writer: &Mutex<Option<StreamConn>>, kind: &str) {
 
 /// Spawns an isolated `jarvis-mcp --background` (`Xephyr`) worker for a background task
 /// so it executes in parallel without touching the user's cursor or foreground windows.
+/// Stop retrying after this many consecutive brain failures.
+const MAX_BRAIN_ERRORS: usize = 3;
+
+/// Failures a retry can never fix: usage/spend limits, rate limits that name a reset time, and
+/// authentication or login problems. These stop the task on the first occurrence.
+pub fn brain_error_is_fatal(err: &str) -> bool {
+    let l = err.to_ascii_lowercase();
+    [
+        "spend limit",
+        "usage limit",
+        "rate limit",
+        "limit resets",
+        "usage-credits",
+        "quota",
+        "insufficient credit",
+        "credit balance",
+        "not logged in",
+        "please run /login",
+        "invalid api key",
+        "invalid x-api-key",
+        "authentication",
+        "unauthorized",
+        "401",
+    ]
+    .iter()
+    .any(|p| l.contains(p))
+}
+
 fn spawn_background_job(
     job_id: u64,
     task: String,
@@ -1745,6 +1773,7 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
     let mut recent_clicks: VecDeque<(i64, i64)> = VecDeque::with_capacity(6);
     let mut consecutive_click_only: usize = 0;
     let mut consecutive_loop_blocks: usize = 0;
+    let mut consecutive_brain_errors: usize = 0;
     let mut last_l0_cmds: Option<(Vec<String>, Instant)> = None;
     let mut pending_fragment: Option<(String, Instant)> = None;
     let mut pending_omni_audio: Option<String> = None;
@@ -2409,6 +2438,7 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
             api_key_opt,
         ) {
             Ok(vlm) => {
+                consecutive_brain_errors = 0;
                 run_sink.record_span(
                     "Brain (VLM)",
                     "brain-http",
@@ -2815,7 +2845,28 @@ pub fn run_duplex(args: DuplexArgs) -> Result<(), String> {
                     eprintln!("[duplex/preempt] aborted in-flight VLM turn {turn}");
                 } else {
                     eprintln!("[duplex/vlm] error: {err}");
-                    thread::sleep(Duration::from_millis(400));
+                    consecutive_brain_errors += 1;
+                    if brain_error_is_fatal(&err) || consecutive_brain_errors >= MAX_BRAIN_ERRORS {
+                        // Retrying cannot fix a spend limit or a login problem, and a brain that
+                        // keeps failing burns calls forever (one session made ~270 failed calls).
+                        let why: String = err.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+                        eprintln!("[duplex/stop] brain unavailable, task stopped: {why}");
+                        cur_task.clear();
+                        pending_steps.clear();
+                        history.clear();
+                        pending_zoom = None;
+                        recent_clicks.clear();
+                        consecutive_loop_blocks = 0;
+                        consecutive_brain_errors = 0;
+                        task_running.store(false, Ordering::Relaxed);
+                        state = SessionState::Idle;
+                        set_hud("PAUSED", "Brain unavailable");
+                        run_sink.commit_live("brain_unavailable");
+                        run_sink.flush_if_pinned();
+                    } else {
+                        // Brief, growing pause between retries of a transient failure.
+                        thread::sleep(Duration::from_millis(400 * consecutive_brain_errors as u64));
+                    }
                 }
             }
         }
@@ -2940,6 +2991,20 @@ pub fn run_listen_once(vad_rms: u32, vad_silence_ms: u64, stt: &SlotConfig) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limit_and_login_errors_are_fatal_but_a_bad_reply_is_retried() {
+        // The exact reply that was retried ~270 times in a live session.
+        assert!(brain_error_is_fatal("no JSON object in reply: You've hit your monthly spend limit \u{b7} your 5-hour limit resets soon"));
+        assert!(brain_error_is_fatal("HTTP error (HTTP/1.1 429): rate limit exceeded"));
+        assert!(brain_error_is_fatal("command exited 1: Not logged in \u{b7} Please run /login"));
+        assert!(brain_error_is_fatal("HTTP error 401 Unauthorized: invalid api key"));
+        // Transient problems get a few retries before the task is stopped.
+        assert!(!brain_error_is_fatal("no JSON object in reply: Sure, here is the screen"));
+        assert!(!brain_error_is_fatal("command timed out after 180s"));
+        assert!(!brain_error_is_fatal("curl: (28) Operation timed out"));
+        assert_eq!(MAX_BRAIN_ERRORS, 3);
+    }
 
     #[test]
     fn rms_computes_silence_and_tone() {
